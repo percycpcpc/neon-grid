@@ -597,6 +597,21 @@ composer.addPass(hdrClampPass);
 
 // Half-internal-resolution bloom (400x225 at 800x450; UnrealBloomPass bright target = size/2)
 const bloom = new UnrealBloomPass(new THREE.Vector2(800, 450), NO_BLOOM_PARAM ? 0 : 0.65, 0.32, 1.15);
+// Fix Three.js r170 UnrealBloomPass square-bloom artifact: default sigma = kernelRadius leaves
+// 61-80% weight at the outer tap, turning bright circular embers into glowing squares.
+// Recompute gaussianCoefficients with sigma = 0.36*(R-1) (~2% edge weight) for true round halos.
+if (bloom.separableBlurMaterials) {
+  for (const bm of bloom.separableBlurMaterials) {
+    const coeffs = bm?.uniforms?.gaussianCoefficients?.value;
+    if (Array.isArray(coeffs) && coeffs.length > 1) {
+      const r = coeffs.length;
+      const sigma = Math.max(0.85, (r - 1) * 0.36);
+      for (let i = 0; i < r; i++) {
+        coeffs[i] = (0.39894 * Math.exp(-0.5 * i * i / (sigma * sigma))) / sigma;
+      }
+    }
+  }
+}
 bloom.enabled = !NO_BLOOM_PARAM;
 composer.addPass(bloom);
 
@@ -902,8 +917,8 @@ const sootMaskTex = (() => {
   return t;
 })();
 
-// Merge array of { geo, pos, rot, scale, color, emit, emitCol, partId } into one flat-shaded BufferGeometry
-function mergePrimitives(parts) {
+// Merge array of { geo, pos, rot, scale, color, emit, emitCol, partId, aoBot, aoTop, facetAO, hip, knee } into one flat-shaded BufferGeometry
+function mergePrimitives(parts, withJoints = false) {
   const prepared = [];
   let totalVerts = 0;
   for (const p of parts) {
@@ -915,6 +930,7 @@ function mergePrimitives(parts) {
     );
     g.applyMatrix4(_m4);
     g.computeVertexNormals();
+    g.computeBoundingBox();
     const count = g.attributes.position.count;
     prepared.push({ g, p, count });
     totalVerts += count;
@@ -923,25 +939,44 @@ function mergePrimitives(parts) {
   const nrmArr = new Float32Array(totalVerts * 3);
   const uvArr  = new Float32Array(totalVerts * 2);
   const colArr = new Float32Array(totalVerts * 3);
-  const emitArr = new Float32Array(totalVerts);
-  const emitColArr = new Float32Array(totalVerts * 3);
-  const partArr = new Float32Array(totalVerts);
+  const emitDataArr = new Float32Array(totalVerts * 4); // rgb = emitCol, a = emit
+  const hipPartArr  = withJoints ? new Float32Array(totalVerts * 4) : null; // xyz = hip, w = partId
+  const kneeArr     = withJoints ? new Float32Array(totalVerts * 3) : null;
 
   let off = 0;
   for (const { g, p, count } of prepared) {
-    posArr.set(g.attributes.position.array, off * 3);
-    nrmArr.set(g.attributes.normal.array, off * 3);
+    const gPos = g.attributes.position.array;
+    const gNrm = g.attributes.normal.array;
+    posArr.set(gPos, off * 3);
+    nrmArr.set(gNrm, off * 3);
     if (g.attributes.uv) uvArr.set(g.attributes.uv.array, off * 2);
-    _cTmp.setHex(p.color ?? C.ash);
+    _cTmp.setHex(p.color ?? 0xffffff);
     _cTmp2.setHex(p.emitCol ?? C.fire);
     const em = p.emit ?? 0;
     const pid = p.partId ?? 0;
+    const aoBot = p.aoBot ?? 1.0;
+    const aoTop = p.aoTop ?? 1.0;
+    const facetAO = p.facetAO ?? 0.0;
+    const shadeMul = p.shade ?? 1.0;
+    const minY = g.boundingBox ? g.boundingBox.min.y : 0;
+    const spanY = g.boundingBox ? Math.max(0.001, g.boundingBox.max.y - minY) : 1;
+    const hx = p.hip?.[0] || 0, hy = p.hip?.[1] || 0, hz = p.hip?.[2] || 0;
+    const kx = p.knee?.[0] || 0, ky = p.knee?.[1] || 0, kz = p.knee?.[2] || 0;
     for (let i = 0; i < count; i++) {
       const i3 = (off + i) * 3;
-      colArr[i3] = _cTmp.r; colArr[i3 + 1] = _cTmp.g; colArr[i3 + 2] = _cTmp.b;
-      emitColArr[i3] = _cTmp2.r; emitColArr[i3 + 1] = _cTmp2.g; emitColArr[i3 + 2] = _cTmp2.b;
-      emitArr[off + i] = em;
-      partArr[off + i] = pid;
+      const i4 = (off + i) * 4;
+      const ly = Math.max(0, Math.min(1, (gPos[i * 3 + 1] - minY) / spanY));
+      const ny = gNrm[i * 3 + 1];
+      let ao = (aoBot + (aoTop - aoBot) * ly) * shadeMul;
+      if (facetAO > 0) ao *= Math.max(0.50, Math.min(1.18, 1.0 + ny * facetAO));
+      colArr[i3]     = Math.min(1.0, _cTmp.r * ao);
+      colArr[i3 + 1] = Math.min(1.0, _cTmp.g * ao);
+      colArr[i3 + 2] = Math.min(1.0, _cTmp.b * ao);
+      emitDataArr[i4] = _cTmp2.r; emitDataArr[i4 + 1] = _cTmp2.g; emitDataArr[i4 + 2] = _cTmp2.b; emitDataArr[i4 + 3] = em;
+      if (withJoints) {
+        hipPartArr[i4] = hx; hipPartArr[i4 + 1] = hy; hipPartArr[i4 + 2] = hz; hipPartArr[i4 + 3] = pid;
+        kneeArr[i3] = kx; kneeArr[i3 + 1] = ky; kneeArr[i3 + 2] = kz;
+      }
     }
     off += count;
     g.dispose();
@@ -951,10 +986,84 @@ function mergePrimitives(parts) {
   out.setAttribute('normal', new THREE.BufferAttribute(nrmArr, 3));
   out.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
   out.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
-  out.setAttribute('aEmit', new THREE.BufferAttribute(emitArr, 1));
-  out.setAttribute('aEmitCol', new THREE.BufferAttribute(emitColArr, 3));
-  out.setAttribute('aPartId', new THREE.BufferAttribute(partArr, 1));
+  out.setAttribute('aEmitData', new THREE.BufferAttribute(emitDataArr, 4));
+  if (withJoints) {
+    out.setAttribute('aHipPart', new THREE.BufferAttribute(hipPartArr, 4));
+    out.setAttribute('aKnee', new THREE.BufferAttribute(kneeArr, 3));
+  }
   return out;
+}
+
+// Bake vertical + facet AO vertex colors onto a standalone BufferGeometry (for vertex-colored furnace iron)
+function ensureVertexAO(geo, aoBot = 0.78, aoTop = 1.06, facetAO = 0.14) {
+  const g = geo.index ? geo.toNonIndexed() : geo;
+  g.computeVertexNormals();
+  g.computeBoundingBox();
+  const pos = g.attributes.position;
+  const nrm = g.attributes.normal;
+  const minY = g.boundingBox ? g.boundingBox.min.y : 0;
+  const spanY = g.boundingBox ? Math.max(0.001, g.boundingBox.max.y - minY) : 1;
+  const col = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const ly = Math.max(0, Math.min(1, (pos.getY(i) - minY) / spanY));
+    const ny = nrm.getY(i);
+    let ao = (aoBot + (aoTop - aoBot) * ly) * Math.max(0.55, Math.min(1.16, 1.0 + ny * facetAO));
+    ao = Math.max(0.45, Math.min(1.0, ao));
+    col[i * 3] = col[i * 3 + 1] = col[i * 3 + 2] = ao;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return g;
+}
+
+// Normalize geometry XY UVs to [0..1] (used on beveled crit fracture plates so sootMaskTex vein centers cleanly)
+function normalizeBoxUV(geo) {
+  geo.computeBoundingBox();
+  const bb = geo.boundingBox;
+  const sx = Math.max(0.001, bb.max.x - bb.min.x);
+  const sy = Math.max(0.001, bb.max.y - bb.min.y);
+  const pos = geo.attributes.position;
+  const uv = new Float32Array(pos.count * 2);
+  for (let i = 0; i < pos.count; i++) {
+    uv[i * 2]     = (pos.getX(i) - bb.min.x) / sx;
+    uv[i * 2 + 1] = (pos.getY(i) - bb.min.y) / sy;
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  return geo;
+}
+
+// 12-tri tapered frustum box centered at origin (far more sculptural than plain axis cubes)
+function makeTaperBox(wBot, dBot, wTop, dTop, h) {
+  const g = new THREE.BoxGeometry(1, h, 1);
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const isTop = pos.getY(i) > 0;
+    pos.setX(i, pos.getX(i) * (isTop ? wTop : wBot));
+    pos.setZ(i, pos.getZ(i) * (isTop ? dTop : dBot));
+  }
+  pos.needsUpdate = true;
+  g.computeVertexNormals();
+  return g;
+}
+
+// Beveled extruded 2D silhouette centered at origin (gothic crown fins, buttresses, crit shields, arch plates)
+function makeBevelProfile(pts, depth, bevel = 0.018) {
+  const sh = new THREE.Shape();
+  sh.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) sh.lineTo(pts[i][0], pts[i][1]);
+  sh.closePath();
+  const innerD = Math.max(0.005, depth - bevel * 2);
+  const g = new THREE.ExtrudeGeometry(sh, {
+    depth: innerD, bevelEnabled: bevel > 0.0005, bevelThickness: bevel, bevelSize: bevel,
+    bevelSegments: 1, curveSegments: 1, steps: 1
+  });
+  g.translate(0, 0, -innerD * 0.5);
+  return g;
+}
+
+// Solid thick-walled lathed profile (open bells, brazier bowls, chimney cowls, domed reservoirs)
+function makeLatheShell(profilePts, segs = 8) {
+  const v2 = profilePts.map(([r, y]) => new THREE.Vector2(Math.max(0.0001, r), y));
+  return new THREE.LatheGeometry(v2, segs);
 }
 
 // ============================================================================
@@ -962,7 +1071,7 @@ function mergePrimitives(parts) {
 // ============================================================================
 function makeFurnaceIronMat(baseHex = C.iron, roughness = 0.72, metalness = 0.35) {
   const mat = new THREE.MeshStandardMaterial({
-    color: baseHex, map: ashAtlasTex, roughness, metalness, flatShading: true
+    color: baseHex, map: ashAtlasTex, vertexColors: true, roughness, metalness, flatShading: true
   });
   const u = { uForgeGlow: { value: 0 }, uGlowCol: { value: new THREE.Color(C.fire) } };
   mat.userData.u = u;
@@ -1537,9 +1646,19 @@ const landmarkSystem = (() => {
 
   backdropGroup.add(instChimneys, instChimCaps, instFoundryA, instFoundryB, instRecess, instMonPiers, instMonLint, instMonCool);
 
-  // Two optional low cutout mist strips beyond battlefield (opacity <= 0.08, disabled on Rung 1)
-  const mistMat = new THREE.MeshBasicMaterial({
-    color: C.smoke, transparent: true, opacity: 0.075, depthWrite: false, side: THREE.DoubleSide
+  // Two optional low soft-faded mist strips beyond battlefield (opacity <= 0.08, disabled on Rung 1)
+  const mistMat = new THREE.ShaderMaterial({
+    vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      varying vec2 vUv;
+      void main() {
+        float hx = smoothstep(0.0, 0.24, vUv.x) * (1.0 - smoothstep(0.76, 1.0, vUv.x));
+        float hy = smoothstep(0.0, 0.38, vUv.y) * (1.0 - smoothstep(0.22, 1.0, vUv.y));
+        float a = hx * hy * 0.075;
+        gl_FragColor = vec4(0.042, 0.054, 0.078, a);
+      }
+    `,
+    transparent: true, depthWrite: false, blending: THREE.NormalBlending, side: THREE.DoubleSide, toneMapped: false
   });
   const mistGroup = new THREE.Group();
   const mistA = new THREE.Mesh(new THREE.PlaneGeometry(26, 2.2), mistMat);
@@ -1746,7 +1865,7 @@ function buildFurnaceRig() {
     crucibleMat: makeFlameMat(C.fire, 3.6, 5.1),
     // Base & heart parts
     heartGroup: new THREE.Group(),
-    archLeft: null, archRight: null, archTop: null, heartRecess: null,
+    archLeft: null, archRight: null, archTop: null, heartRecess: null, heartGrate: null,
     outerFlame: null, innerFlame: null,
     // Track D modules
     dmgSurround: null, dmgRibL: null, dmgRibR: null, dmgJaw: null,
@@ -1772,121 +1891,271 @@ function buildFurnaceRig() {
     crownFins: [],
     buttresses: [],
     crucibleMesh: null,
-    // Engraved foundation seal
-    sealWedges: [],
-    sealTicks: [],
+    // Engraved foundation seal (instanced to minimize draw calls)
+    sealWedgesInst: null,
+    sealTicksInst: null,
     sealPlaque: null
   };
 
+  // Shared unit primitives & AO helper for Furnace sub-assemblies
+  const uBox = new THREE.BoxGeometry(1, 1, 1);
+  const uCyl8 = new THREE.CylinderGeometry(1, 1, 1, 8);
+  const rivetGeo = ensureVertexAO(new THREE.OctahedronGeometry(0.022, 0), 0.72, 1.08, 0.18);
+  const fPart = (parts, aoBot = 0.72, aoTop = 1.06, facetAO = 0.16) =>
+    mergePrimitives(parts.map(p => ({ color: 0xffffff, aoBot, aoTop, facetAO, ...p })));
+
+  // Build an InstancedMesh of oriented faceted rivet studs
+  const makeRivetBatch = (specs, mat = MAT.ashBase) => {
+    const im = new THREE.InstancedMesh(rivetGeo, mat, specs.length);
+    for (let i = 0; i < specs.length; i++) {
+      const [x, y, z, nx, ny, nz, sc = 1.0] = specs[i];
+      _vB.set(nx, ny, nz).normalize();
+      _q.setFromUnitVectors(_up, _vB);
+      _m4.compose(_vA.set(x, y, z), _q, _s3.set(sc, sc * 0.55, sc));
+      im.setMatrixAt(i, _m4);
+    }
+    im.instanceMatrix.needsUpdate = true;
+    return im;
+  };
+
   // --- Initial Brazier Silhouette (1.25 high, 0.95 wide) ---
-  // Ash foot ring (8-sided, r=0.62, h=0.10)
-  const footRing = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.65, 0.10, 8), MAT.ashBase);
-  footRing.position.y = 0.05;
+  // Stepped chamfered 8-sided ash foot ring (r=0.66 -> 0.60, h=0.11) + radial mortar lugs
+  const footLathe = makeLatheShell([
+    [0.52, 0.0], [0.66, 0.0], [0.66, 0.055], [0.62, 0.095], [0.56, 0.105], [0.52, 0.105]
+  ], 8);
+  const footParts = [{ geo: footLathe, pos: [0, 0, 0] }];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    footParts.push({ geo: uBox, pos: [Math.cos(a) * 0.62, 0.05, Math.sin(a) * 0.62], rot: [0, -a, 0], scale: [0.06, 0.095, 0.09], shade: 0.78 });
+  }
+  const footRing = new THREE.Mesh(fPart(footParts, 0.72, 1.04, 0.16), MAT.ashBase);
+  footLathe.dispose();
   footRing.receiveShadow = true;
   footRing.castShadow = true;
   root.add(footRing);
 
-  // Eight-sided plinth (r=0.55, h=0.22)
-  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.58, 0.22, 8), MAT.ironBase);
-  plinth.position.y = 0.21;
+  // Riveted 8-sided iron plinth (r=0.55, h=0.22) with top/bottom molded iron flanges + corner gussets
+  const plinthLathe = makeLatheShell([
+    [0.01, 0.0], [0.60, 0.0], [0.60, 0.04], [0.56, 0.05], [0.54, 0.18], [0.58, 0.195], [0.56, 0.225], [0.01, 0.225]
+  ], 8);
+  const plinthParts = [{ geo: plinthLathe, pos: [0, 0.10, 0] }];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8; // align on octagon corners so front numeral plaque stays clear!
+    plinthParts.push({
+      geo: uBox, pos: [Math.cos(a) * 0.56, 0.21, Math.sin(a) * 0.56],
+      rot: [0, -a, 0], scale: [0.075, 0.17, 0.065], shade: 0.86
+    });
+  }
+  const plinth = new THREE.Mesh(fPart(plinthParts, 0.70, 1.05, 0.18), MAT.ironBase);
+  plinthLathe.dispose();
   plinth.castShadow = true;
   plinth.receiveShadow = true;
   root.add(plinth);
 
-  // Engraved Foundation Seal around plinth apron (6 perm wedges, 12 reboot ticks, center numeral)
-  const wedgeGeo = new THREE.BoxGeometry(0.24, 0.04, 0.14);
+  // Engraved Foundation Seal around plinth apron (6 instanced beveled perm wedges, 12 instanced reboot ticks, framed numeral)
+  const sealMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.78, metalness: 0.24, flatShading: true });
+  const wedgeGeo = makeBevelProfile([[-0.11, -0.06], [0.11, -0.06], [0.09, 0.06], [-0.09, 0.06]], 0.045, 0.01);
+  wedgeGeo.rotateX(-Math.PI / 2);
+  rig.sealWedgesInst = new THREE.InstancedMesh(wedgeGeo, sealMat, 6);
   for (let i = 0; i < 6; i++) {
     const a = (i / 6) * Math.PI * 2 + Math.PI / 6;
-    const w = new THREE.Mesh(wedgeGeo, MAT.sealRecess);
-    w.position.set(Math.cos(a) * 0.72, 0.02, Math.sin(a) * 0.72);
-    w.rotation.y = -a + Math.PI / 2;
-    root.add(w);
-    rig.sealWedges.push(w);
+    _q.setFromAxisAngle(_up, -a + Math.PI / 2);
+    _m4.compose(_vA.set(Math.cos(a) * 0.73, 0.022, Math.sin(a) * 0.73), _q, _s3.set(1, 1, 1));
+    rig.sealWedgesInst.setMatrixAt(i, _m4);
+    rig.sealWedgesInst.setColorAt(i, _cTmp.setHex(0x242833));
   }
-  const tickGeo = new THREE.BoxGeometry(0.05, 0.045, 0.09);
+  rig.sealWedgesInst.instanceMatrix.needsUpdate = true;
+  if (rig.sealWedgesInst.instanceColor) rig.sealWedgesInst.instanceColor.needsUpdate = true;
+  root.add(rig.sealWedgesInst);
+
+  const tickGeo = makeTaperBox(0.056, 0.095, 0.040, 0.075, 0.048);
+  rig.sealTicksInst = new THREE.InstancedMesh(tickGeo, sealMat, 12);
   for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2;
-    const tk = new THREE.Mesh(tickGeo, MAT.sealRecess);
-    tk.position.set(Math.cos(a) * 0.85, 0.022, Math.sin(a) * 0.85);
-    tk.rotation.y = -a + Math.PI / 2;
-    root.add(tk);
-    rig.sealTicks.push(tk);
+    _q.setFromAxisAngle(_up, -a + Math.PI / 2);
+    _m4.compose(_vA.set(Math.cos(a) * 0.86, 0.024, Math.sin(a) * 0.86), _q, _s3.set(1, 1, 1));
+    rig.sealTicksInst.setMatrixAt(i, _m4);
+    rig.sealTicksInst.setColorAt(i, _cTmp.setHex(0x242833));
   }
+  rig.sealTicksInst.instanceMatrix.needsUpdate = true;
+  if (rig.sealTicksInst.instanceColor) rig.sealTicksInst.instanceColor.needsUpdate = true;
+  root.add(rig.sealTicksInst);
+  // Framed bronze/iron bezel around foundation numeral plaque
+  const plaqueBezel = new THREE.Mesh(
+    fPart([
+      { geo: uBox, pos: [0, 0.21, 0.548], scale: [0.36, 0.20, 0.035], shade: 0.85 },
+      { geo: uBox, pos: [0, 0.305, 0.562], scale: [0.37, 0.028, 0.032], shade: 1.05 },
+      { geo: uBox, pos: [0, 0.115, 0.562], scale: [0.37, 0.028, 0.032], shade: 0.72 }
+    ]), MAT.ironBase
+  );
   const plaque = new THREE.Mesh(
     new THREE.PlaneGeometry(0.32, 0.16),
     new THREE.MeshBasicMaterial({ map: sealNumTex })
   );
-  plaque.position.set(0, 0.21, 0.56);
-  root.add(plaque);
+  plaque.position.set(0, 0.21, 0.572);
+  root.add(plaqueBezel, plaque);
   rig.sealPlaque = plaque;
 
-  // Four box legs (.12 x .28 x .12)
-  const legGeo = new THREE.BoxGeometry(0.12, 0.28, 0.12);
-  for (const [lx, lz] of [[-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]]) {
-    const leg = new THREE.Mesh(legGeo, MAT.ironBase);
-    leg.position.set(lx, 0.44, lz);
-    leg.castShadow = true;
-    root.add(leg);
+  // Four sculpted cast-iron buttress legs with flared foot pads & diagonal gusset webs
+  const legTaper = makeTaperBox(0.14, 0.14, 0.10, 0.10, 0.26);
+  const legFoot = makeTaperBox(0.19, 0.19, 0.14, 0.14, 0.06);
+  const legParts = [];
+  for (const [lx, lz] of [[-0.26, -0.26], [0.26, -0.26], [-0.26, 0.26], [0.26, 0.26]]) {
+    const ang = Math.atan2(lx, lz);
+    legParts.push(
+      { geo: legTaper, pos: [lx, 0.45, lz], rot: [0, ang, 0] },
+      { geo: legFoot, pos: [lx * 1.08, 0.34, lz * 1.08], rot: [0, ang, 0], shade: 0.82 },
+      { geo: uBox, pos: [lx * 0.82, 0.48, lz * 0.82], rot: [0.42 * Math.sign(lz), 0, -0.42 * Math.sign(lx)], scale: [0.06, 0.22, 0.06], shade: 0.72 }
+    );
   }
+  const legsMesh = new THREE.Mesh(fPart(legParts, 0.68, 1.04, 0.18), MAT.ironBase);
+  legsMesh.castShadow = true;
+  legsMesh.receiveShadow = true;
+  root.add(legsMesh);
+  legTaper.dispose(); legFoot.dispose();
 
-  // Brazier bowl: open 8-sided tapered cylinder (bottom r=0.30, top r=0.45, h=0.38)
-  const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.30, 0.38, 8, 1, true), MAT.ironBase);
-  bowl.material.side = THREE.DoubleSide;
-  bowl.position.y = 0.66;
+  // Ribbed thick-walled 8-sided brazier bowl (bottom r=0.30, top r=0.46, h=0.38) with rolled iron lip + 8 vertical ribs
+  const bowlLathe = makeLatheShell([
+    [0.24, 0.0], [0.31, 0.0], [0.44, 0.31], [0.49, 0.34], [0.48, 0.39], [0.42, 0.39], [0.41, 0.32], [0.27, 0.05]
+  ], 8);
+  const bowlParts = [{ geo: bowlLathe, pos: [0, 0.47, 0] }];
+  const bowlRib = makeTaperBox(0.055, 0.06, 0.045, 0.08, 0.36);
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    bowlParts.push({
+      geo: bowlRib, pos: [Math.cos(a) * 0.39, 0.66, Math.sin(a) * 0.39],
+      rot: [0, -a + Math.PI / 2, -0.34], shade: 0.90
+    });
+  }
+  const bowl = new THREE.Mesh(fPart(bowlParts, 0.66, 1.06, 0.18), MAT.ironBase);
   bowl.castShadow = true;
-  const bowlFloor = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.30, 0.08, 8), MAT.blackRecess);
+  bowl.receiveShadow = true;
+  bowlLathe.dispose(); bowlRib.dispose();
+  const bowlFloor = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.29, 0.08, 8), MAT.blackRecess);
   bowlFloor.position.y = 0.52;
   root.add(bowl, bowlFloor);
 
-  // Heart aperture at Y = 0.75: black recess .34 x .30 framed by three .10-thick boxes + nested 6-sided flame cones
+  // Heart aperture at Y = 0.75: black recess framed by sculpted hearth pilasters, curved 5-voussoir arch, and proper forged iron grate
   rig.heartGroup.position.set(0, 0.75, 0.08);
-  const unitBox = new THREE.BoxGeometry(1, 1, 1);
-  rig.heartRecess = new THREE.Mesh(unitBox, MAT.blackRecess);
+  rig.heartRecess = new THREE.Mesh(uBox, MAT.blackRecess);
   rig.heartRecess.position.set(0, 0.0, 0.06);
-  rig.archLeft  = new THREE.Mesh(unitBox, MAT.ashBase);
-  rig.archRight = new THREE.Mesh(unitBox, MAT.ashBase);
-  rig.archTop   = new THREE.Mesh(unitBox, MAT.ashBase);
+
+  // Sculpted hearth pilaster normalized to 1x1x1 (scales cleanly via applyFurnaceState!)
+  const pilGeo = fPart([
+    { geo: uBox, pos: [0, 0, 0], scale: [0.84, 0.84, 0.88] },
+    { geo: uBox, pos: [0, -0.44, 0.04], scale: [1.0, 0.14, 1.0], shade: 0.76 },
+    { geo: uBox, pos: [0,  0.44, 0.04], scale: [1.0, 0.14, 1.0], shade: 1.06 },
+    { geo: uBox, pos: [0, 0, 0.44], scale: [0.45, 0.76, 0.16], shade: 0.92 }
+  ], 0.70, 1.06, 0.18);
+  rig.archLeft  = new THREE.Mesh(pilGeo, MAT.ashBase);
+  rig.archRight = new THREE.Mesh(pilGeo, MAT.ashBase);
+
+  // Curved 5-voussoir pointed hearth arch crown normalized to ~1.0 width x 1.0 height x 1.0 depth
+  const archTopGeo = fPart([
+    { geo: uBox, pos: [-0.38, -0.14, 0], rot: [0, 0,  0.34], scale: [0.28, 0.72, 0.92], shade: 0.88 },
+    { geo: uBox, pos: [ 0.38, -0.14, 0], rot: [0, 0, -0.34], scale: [0.28, 0.72, 0.92], shade: 0.88 },
+    { geo: uBox, pos: [-0.18,  0.14, 0.02], rot: [0, 0,  0.16], scale: [0.28, 0.72, 0.98], shade: 0.96 },
+    { geo: uBox, pos: [ 0.18,  0.14, 0.02], rot: [0, 0, -0.16], scale: [0.28, 0.72, 0.98], shade: 0.96 },
+    { geo: makeTaperBox(0.18, 1.08, 0.25, 1.12, 0.95), pos: [0, 0.24, 0.06], shade: 1.08 } // raised keystone
+  ], 0.72, 1.08, 0.18);
+  rig.archTop = new THREE.Mesh(archTopGeo, MAT.ashBase);
   rig.archLeft.castShadow = rig.archRight.castShadow = rig.archTop.castShadow = true;
 
-  // Nested 6-sided flame cones (.18 x .46 outer, .10 x .32 inner), anchored at base
-  const outerConeGeo = new THREE.ConeGeometry(0.18, 0.46, 6);
-  outerConeGeo.translate(0, 0.23, 0);
-  const innerConeGeo = new THREE.ConeGeometry(0.10, 0.32, 6);
-  innerConeGeo.translate(0, 0.16, 0);
-  rig.outerFlame = new THREE.Mesh(outerConeGeo, rig.outerFlameMat);
-  rig.outerFlame.position.set(0, -0.14, 0.12);
+  // Proper forged iron grate spanning lower half of arched mouth in front of fire (scales horizontally with mouthW!)
+  const grateParts = [
+    { geo: uBox, pos: [0, -0.155, 0.225], scale: [1.0, 0.036, 0.065], shade: 0.72 }, // bottom sill
+    { geo: uBox, pos: [0, -0.012, 0.232], scale: [0.98, 0.026, 0.042], shade: 0.84 } // upper crossbar
+  ];
+  for (let gi = -2; gi <= 2; gi++) {
+    grateParts.push({
+      geo: uBox, pos: [gi * 0.185, -0.078, 0.232],
+      scale: [0.048, 0.17, 0.045], shade: gi === 0 ? 0.88 : 0.78
+    });
+  }
+  rig.heartGrate = new THREE.Mesh(fPart(grateParts, 0.60, 0.92, 0.14), MAT.ironBase);
+
+  // Nested 8-sided multi-segment flame cones (smooth sine tip ripple!) + side flame tongues recessed cleanly behind grate
+  const outerFlameGeo = mergePrimitives([
+    { geo: new THREE.ConeGeometry(0.18, 0.46, 8, 4), pos: [0, 0.23, 0] },
+    { geo: new THREE.ConeGeometry(0.095, 0.30, 6, 3), pos: [-0.08, 0.15, 0.02], rot: [0, 0, 0.20] },
+    { geo: new THREE.ConeGeometry(0.095, 0.28, 6, 3), pos: [ 0.08, 0.14, 0.01], rot: [0, 0, -0.22] }
+  ]);
+  const innerConeGeo = new THREE.ConeGeometry(0.105, 0.34, 8, 4);
+  innerConeGeo.translate(0, 0.17, 0);
+  rig.outerFlame = new THREE.Mesh(outerFlameGeo, rig.outerFlameMat);
+  rig.outerFlame.position.set(0, -0.14, 0.07);
   rig.innerFlame = new THREE.Mesh(innerConeGeo, rig.innerFlameMat);
-  rig.innerFlame.position.set(0, -0.12, 0.15);
-  rig.heartGroup.add(rig.heartRecess, rig.archLeft, rig.archRight, rig.archTop, rig.outerFlame, rig.innerFlame);
+  rig.innerFlame.position.set(0, -0.12, 0.10);
+  rig.heartGroup.add(rig.heartRecess, rig.archLeft, rig.archRight, rig.archTop, rig.heartGrate, rig.outerFlame, rig.innerFlame);
   root.add(rig.heartGroup);
 
-  // Reserved mounting rail behind brazier (so early M1..M5 attaches cleanly at T0..T4!)
+  // Base instanced rivet studs (plinth rim, brazier lip, hearth pilasters)
+  const baseRivetSpecs = [];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    baseRivetSpecs.push([Math.cos(a) * 0.56, 0.26, Math.sin(a) * 0.56, Math.cos(a), 0.1, Math.sin(a), 1.0]);
+    baseRivetSpecs.push([Math.cos(a) * 0.48, 0.83, Math.sin(a) * 0.48, Math.cos(a), 0.25, Math.sin(a), 0.95]);
+    baseRivetSpecs.push([Math.cos(a) * 0.38, 0.56, Math.sin(a) * 0.38, Math.cos(a), -0.2, Math.sin(a), 0.85]);
+  }
+  root.add(makeRivetBatch(baseRivetSpecs, MAT.ashBase));
+
+  // Reserved riveted iron I-beam mounting rail behind brazier (so early M1..M5 attaches cleanly at T0..T4!)
   rig.mountRail = new THREE.Group();
-  const railSpine = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.55, 0.12), MAT.ironBase);
-  railSpine.position.set(0, 1.25, -0.22);
-  railSpine.castShadow = true;
-  const railBarLow = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.10, 0.10), MAT.ironBase);
-  railBarLow.position.set(0, 1.00, -0.16);
-  const railBarMid = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.10, 0.10), MAT.ironBase);
-  railBarMid.position.set(0, 1.45, -0.18);
-  rig.mountRail.add(railSpine, railBarLow, railBarMid);
+  const railMesh = new THREE.Mesh(fPart([
+    { geo: uBox, pos: [0, 1.25, -0.22], scale: [0.14, 1.56, 0.12] },
+    { geo: uBox, pos: [0, 1.25, -0.155], scale: [0.18, 1.56, 0.032], shade: 0.92 },
+    { geo: uBox, pos: [0, 1.25, -0.285], scale: [0.18, 1.56, 0.032], shade: 0.78 },
+    { geo: uBox, pos: [0, 1.00, -0.16], scale: [1.14, 0.11, 0.10] },
+    { geo: uBox, pos: [-0.34, 1.00, -0.16], scale: [0.06, 0.16, 0.13], shade: 0.94 },
+    { geo: uBox, pos: [ 0.34, 1.00, -0.16], scale: [0.06, 0.16, 0.13], shade: 0.94 },
+    { geo: uBox, pos: [0, 1.45, -0.18], scale: [1.54, 0.11, 0.10] },
+    { geo: uBox, pos: [-0.52, 1.45, -0.18], scale: [0.06, 0.16, 0.13], shade: 0.94 },
+    { geo: uBox, pos: [ 0.52, 1.45, -0.18], scale: [0.06, 0.16, 0.13], shade: 0.94 },
+    { geo: uBox, pos: [0, 1.95, -0.18], scale: [0.34, 0.12, 0.14], shade: 1.04 },
+    { geo: uBox, pos: [-0.24, 1.22, -0.19], rot: [0, 0, -0.58], scale: [0.06, 0.52, 0.06], shade: 0.74 },
+    { geo: uBox, pos: [ 0.24, 1.22, -0.19], rot: [0, 0,  0.58], scale: [0.06, 0.52, 0.06], shade: 0.74 }
+  ], 0.70, 1.04, 0.16), MAT.ironBase);
+  railMesh.castShadow = true;
+  rig.mountRail.add(railMesh);
   root.add(rig.mountRail);
 
-  // --- TRACK: DAMAGE (D1 surround, D2/D3 ribs, D4 jaw shelf, D5-12 eight clockwise jacket ribs) ---
-  rig.dmgSurround = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.12, 0.18), MAT.trackDmg);
+  // --- TRACK: DAMAGE (D1 beveled brow surround, D2/D3 stepped ribs, D4 toothed jaw shelf, D5-12 beveled jacket ribs) ---
+  const dmgSurGeo = fPart([
+    { geo: makeBevelProfile([[-0.35, -0.05], [0.35, -0.05], [0.30, 0.08], [-0.30, 0.08]], 0.18, 0.02), pos: [0, 0, 0] },
+    { geo: uBox, pos: [0, 0.075, 0.02], scale: [0.46, 0.045, 0.22], shade: 1.06 }
+  ], 0.72, 1.06, 0.18);
+  rig.dmgSurround = new THREE.Mesh(dmgSurGeo, MAT.trackDmg);
   rig.dmgSurround.position.set(0, 1.05, 0.24);
   rig.dmgSurround.castShadow = true;
-  rig.dmgRibL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.48, 0.18), MAT.trackDmg);
-  rig.dmgRibR = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.48, 0.18), MAT.trackDmg);
+
+  const dmgRibGeo = fPart([
+    { geo: makeTaperBox(0.18, 0.19, 0.14, 0.15, 0.48), pos: [0, 0, 0] },
+    { geo: uBox, pos: [0, 0.16, 0.03], scale: [0.20, 0.06, 0.18], shade: 1.06 },
+    { geo: uBox, pos: [0, -0.16, 0.03], scale: [0.21, 0.06, 0.19], shade: 0.78 }
+  ], 0.68, 1.06, 0.18);
+  rig.dmgRibL = new THREE.Mesh(dmgRibGeo, MAT.trackDmg);
+  rig.dmgRibR = new THREE.Mesh(dmgRibGeo, MAT.trackDmg);
   rig.dmgRibL.castShadow = rig.dmgRibR.castShadow = true;
-  rig.dmgJaw = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.12, 0.22), MAT.trackDmg);
+
+  const dmgJawGeo = fPart([
+    { geo: makeBevelProfile([[-0.33, -0.055], [0.33, -0.055], [0.28, 0.06], [-0.28, 0.06]], 0.22, 0.018), pos: [0, 0, 0] },
+    { geo: uBox, pos: [-0.20, 0.045, 0.09], scale: [0.06, 0.07, 0.05], shade: 1.06 },
+    { geo: uBox, pos: [ 0.00, 0.045, 0.09], scale: [0.06, 0.07, 0.05], shade: 1.06 },
+    { geo: uBox, pos: [ 0.20, 0.045, 0.09], scale: [0.06, 0.07, 0.05], shade: 1.06 },
+    { geo: uBox, pos: [-0.22, -0.08, -0.02], rot: [0.35, 0, 0], scale: [0.08, 0.10, 0.16], shade: 0.72 },
+    { geo: uBox, pos: [ 0.22, -0.08, -0.02], rot: [0.35, 0, 0], scale: [0.08, 0.10, 0.16], shade: 0.72 }
+  ], 0.68, 1.06, 0.18);
+  rig.dmgJaw = new THREE.Mesh(dmgJawGeo, MAT.trackDmg);
   rig.dmgJaw.position.set(0, 0.56, 0.30);
   rig.dmgJaw.castShadow = true;
   root.add(rig.dmgSurround, rig.dmgRibL, rig.dmgRibR, rig.dmgJaw);
 
-  const jRibGeo = new THREE.BoxGeometry(0.12, 0.68, 0.16);
+  const jRibGeo = fPart([
+    { geo: makeTaperBox(0.13, 0.16, 0.095, 0.12, 0.68), pos: [0, 0, 0] },
+    { geo: uBox, pos: [0,  0.22, 0.02], scale: [0.15, 0.055, 0.17], shade: 1.06 },
+    { geo: uBox, pos: [0, -0.22, 0.02], scale: [0.16, 0.055, 0.18], shade: 0.80 }
+  ], 0.68, 1.06, 0.18);
   for (let i = 0; i < 8; i++) {
-    // Clockwise around side/rear furnace jacket (clear of front +Z heart opening)
     const ang = 0.68 + (i / 7) * (Math.PI * 2 - 1.36);
     const rib = new THREE.Mesh(jRibGeo, MAT.trackDmg);
     rib.userData.ang = ang;
@@ -1895,13 +2164,20 @@ function buildFurnaceRig() {
     rig.jacketRibs.push(rib);
   }
 
-  // --- TRACK: FIRE RATE (F1/2 bellows w/ 3 accordion folds, F3/4 intake pipes, F5 collar, F6/7 caps, F8 shutters, F9 jet nozzles) ---
+  // --- TRACK: FIRE RATE (F1/2 bellows w/ 3 beveled accordion folds, F3/4 flanged pipes, F5 gear collar, F6/7 louvered caps, F8 shutters, F9 burner nozzles) ---
+  const belCheekGeo = fPart([
+    { geo: makeBevelProfile([[-0.16, -0.20], [0.16, -0.20], [0.12, 0.21], [-0.12, 0.21]], 0.08, 0.015), pos: [0, 0, 0] },
+    { geo: uBox, pos: [0, 0.02, 0.045], scale: [0.22, 0.05, 0.03], shade: 1.06 },
+    { geo: uBox, pos: [0, -0.10, 0.045], scale: [0.28, 0.05, 0.03], shade: 0.84 },
+    { geo: uCyl8, pos: [0, -0.04, 0.05], rot: [Math.PI / 2, 0, 0], scale: [0.055, 0.035, 0.055], shade: 0.94 }
+  ], 0.70, 1.06, 0.18);
+  const belFoldGeo = ensureVertexAO(makeTaperBox(0.28, 0.065, 0.22, 0.045, 0.36), 0.65, 0.98, 0.16);
   const makeBellows = side => {
     const grp = new THREE.Group();
     grp.position.set(side * 0.56, 0.56, -0.06);
-    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.42, 0.08), MAT.trackRate);
+    const plate = new THREE.Mesh(belCheekGeo, MAT.trackRate);
     plate.castShadow = true;
-    const folds = new THREE.InstancedMesh(new THREE.BoxGeometry(0.28, 0.36, 0.06), MAT.ashRecess, 3);
+    const folds = new THREE.InstancedMesh(belFoldGeo, MAT.ashRecess, 3);
     for (let f = 0; f < 3; f++) {
       _m4.compose(_vA.set(0, 0, -0.06 - f * 0.075), _q.identity(), _s3.set(1 - f * 0.06, 1 - f * 0.05, 1));
       folds.setMatrixAt(f, _m4);
@@ -1915,7 +2191,12 @@ function buildFurnaceRig() {
   rig.bellowsL = bL.grp; rig.bellowsFoldsL = bL.folds;
   rig.bellowsR = bR.grp; rig.bellowsFoldsR = bR.folds;
 
-  const pipeGeo = new THREE.CylinderGeometry(0.065, 0.08, 0.68, 6);
+  const pipeGeo = fPart([
+    { geo: new THREE.CylinderGeometry(0.062, 0.078, 0.68, 8), pos: [0, 0, 0] },
+    { geo: new THREE.CylinderGeometry(0.094, 0.094, 0.055, 8), pos: [0, -0.22, 0], shade: 0.84 },
+    { geo: new THREE.CylinderGeometry(0.090, 0.090, 0.055, 8), pos: [0,  0.04, 0], shade: 0.96 },
+    { geo: new THREE.CylinderGeometry(0.088, 0.088, 0.055, 8), pos: [0,  0.28, 0], shade: 1.06 }
+  ], 0.70, 1.06, 0.18);
   rig.pipeL = new THREE.Mesh(pipeGeo, MAT.trackRate);
   rig.pipeL.position.set(-0.56, 1.02, -0.18); rig.pipeL.rotation.z = -0.22; rig.pipeL.castShadow = true;
   rig.pipeR = new THREE.Mesh(pipeGeo, MAT.trackRate);
@@ -1924,68 +2205,96 @@ function buildFurnaceRig() {
 
   rig.ventCollar = new THREE.Group();
   rig.ventCollar.position.set(0, 1.56, -0.34);
-  const collarRing = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.14, 8), MAT.trackRate);
-  rig.ventCollar.add(collarRing);
+  const collarLathe = makeLatheShell([[0.17, -0.07], [0.27, -0.07], [0.27, -0.03], [0.24, -0.02], [0.24, 0.03], [0.26, 0.04], [0.25, 0.07], [0.17, 0.07]], 8);
+  const lugTaper = makeTaperBox(0.09, 0.11, 0.065, 0.08, 0.13);
+  const collarParts = [{ geo: collarLathe, pos: [0, 0, 0] }];
   for (let s = 0; s < 4; s++) {
     const a = (s / 4) * Math.PI * 2;
-    const lug = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 0.10), MAT.ashBase);
-    lug.position.set(Math.cos(a) * 0.26, 0, Math.sin(a) * 0.26);
-    lug.rotation.y = -a;
-    rig.ventCollar.add(lug);
+    collarParts.push({ geo: lugTaper, pos: [Math.cos(a) * 0.26, 0, Math.sin(a) * 0.26], rot: [0, -a, 0], shade: 1.06 });
   }
+  const collarRing = new THREE.Mesh(fPart(collarParts, 0.72, 1.06, 0.16), MAT.trackRate);
+  collarLathe.dispose(); lugTaper.dispose();
+  rig.ventCollar.add(collarRing);
   root.add(rig.ventCollar);
 
-  const capGeo = new THREE.BoxGeometry(0.22, 0.12, 0.22);
+  // Louvered exhaust caps (F6/F7)
+  const capGeo = fPart([
+    { geo: makeTaperBox(0.24, 0.24, 0.18, 0.18, 0.08), pos: [0, -0.02, 0] },
+    { geo: makeTaperBox(0.22, 0.22, 0.10, 0.10, 0.09), pos: [0, 0.07, 0], shade: 1.06 },
+    { geo: uBox, pos: [-0.08, 0.02, 0], scale: [0.03, 0.08, 0.16], shade: 0.76 },
+    { geo: uBox, pos: [ 0.08, 0.02, 0], scale: [0.03, 0.08, 0.16], shade: 0.76 }
+  ], 0.72, 1.08, 0.18);
   rig.capL = new THREE.Mesh(capGeo, MAT.trackRate); rig.capL.position.set(-0.50, 1.38, -0.18);
   rig.capR = new THREE.Mesh(capGeo, MAT.trackRate); rig.capR.position.set( 0.50, 1.38, -0.18);
   root.add(rig.capL, rig.capR);
 
+  const shutterGeo = ensureVertexAO(makeBevelProfile([[-0.075, -0.09], [0.075, -0.09], [0.06, 0.09], [-0.06, 0.09]], 0.04, 0.008), 0.74, 1.06, 0.16);
   for (let s = 0; s < 4; s++) {
     const a = (s / 4) * Math.PI * 2 + Math.PI / 4;
-    const sh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.18, 0.04), MAT.trackRate);
+    const sh = new THREE.Mesh(shutterGeo, MAT.trackRate);
     sh.position.set(Math.cos(a) * 0.28, 0.02, Math.sin(a) * 0.28);
     sh.rotation.y = -a + Math.PI / 2;
     rig.ventCollar.add(sh);
     rig.shutters.push(sh);
   }
 
-  rig.jetNozzles = new THREE.Group();
-  const nozGeo = new THREE.CylinderGeometry(0.055, 0.09, 0.28, 6);
-  const nozL = new THREE.Mesh(nozGeo, MAT.trackRate); nozL.position.set(-0.44, 1.62, -0.22); nozL.rotation.z = 0.35;
-  const nozR = new THREE.Mesh(nozGeo, MAT.trackRate); nozR.position.set( 0.44, 1.62, -0.22); nozR.rotation.z = -0.35;
-  rig.jetNozzles.add(nozL, nozR);
+  const nozLathe = makeLatheShell([
+    [0.03, -0.14], [0.095, -0.14], [0.085, -0.05], [0.06, 0.04], [0.085, 0.12], [0.065, 0.14], [0.04, 0.14], [0.03, 0.04]
+  ], 8);
+  rig.jetNozzles = new THREE.Mesh(fPart([
+    { geo: nozLathe, pos: [-0.44, 1.62, -0.22], rot: [0, 0,  0.35] },
+    { geo: nozLathe, pos: [ 0.44, 1.62, -0.22], rot: [0, 0, -0.35] }
+  ], 0.70, 1.08, 0.18), MAT.trackRate);
+  nozLathe.dispose();
   root.add(rig.jetNozzles);
 
-  // --- TRACK: MULTI-SHOT (M1..M5 fixed iron mouths .26w x .22h x .32d on attached brackets) ---
-  const mBodyGeo = new THREE.BoxGeometry(0.26, 0.22, 0.32);
-  const mLipGeo  = new THREE.BoxGeometry(0.20, 0.15, 0.06);
-  const mCoreGeo = new THREE.BoxGeometry(0.13, 0.09, 0.05);
-  const mBrkGeo  = new THREE.BoxGeometry(0.10, 0.10, 0.36);
+  // --- TRACK: MULTI-SHOT (M1..M5 fixed riveted iron mortar mouths .26w x .22h x .32d w/ integrated rear brackets) ---
+  const mBevel = makeBevelProfile([[-0.13, -0.10], [0.13, -0.10], [0.10, 0.115], [-0.10, 0.115]], 0.32, 0.018);
+  const mLipGeo  = new THREE.BoxGeometry(0.19, 0.14, 0.06);
+  const mCoreGeo = new THREE.ConeGeometry(0.065, 0.10, 6);
+  mCoreGeo.rotateX(Math.PI / 2);
   for (let i = 0; i < 5; i++) {
     const slot = MOUTH_SLOTS[i];
+    const brkX = -Math.sign(slot.x) * 0.08;
+    const bodyGeo = fPart([
+      { geo: mBevel, pos: [0, 0, 0] },
+      { geo: uBox, pos: [0, 0.11, 0.06], scale: [0.22, 0.042, 0.24], shade: 1.06 }, // arched hood brow
+      { geo: uBox, pos: [-0.135, 0, 0.02], scale: [0.032, 0.12, 0.26], shade: 0.84 }, // side recoil rails
+      { geo: uBox, pos: [ 0.135, 0, 0.02], scale: [0.032, 0.12, 0.26], shade: 0.84 },
+      { geo: uBox, pos: [0, -0.10, 0.12], scale: [0.22, 0.038, 0.10], shade: 0.76 }, // jaw lip
+      // Integrated mounting bracket & diagonal strut (saves 5 draw calls!)
+      { geo: uBox, pos: [brkX, -0.02, -0.24], scale: [0.10, 0.10, 0.36], shade: 0.72 },
+      { geo: uBox, pos: [brkX, -0.08, -0.28], rot: [0.45, 0, 0], scale: [0.06, 0.14, 0.06], shade: 0.65 },
+      { geo: uBox, pos: [brkX, -0.02, -0.39], scale: [0.14, 0.14, 0.05], shade: 0.80 }
+    ], 0.68, 1.06, 0.18);
     const mg = new THREE.Group();
     mg.position.set(slot.x, slot.y, slot.z);
-    const body = new THREE.Mesh(mBodyGeo, MAT.trackMulti);
+    const body = new THREE.Mesh(bodyGeo, MAT.trackMulti);
     body.castShadow = true;
     const lip = new THREE.Mesh(mLipGeo, MAT.blackRecess);
-    lip.position.set(0, 0, 0.14);
+    lip.position.set(0, 0, 0.145);
     const coreF = new THREE.Mesh(mCoreGeo, rig.mouthGlowMat);
-    coreF.position.set(0, 0, 0.16);
-    const brk = new THREE.Mesh(mBrkGeo, MAT.ashRecess);
-    brk.position.set(-Math.sign(slot.x) * 0.08, -0.02, -0.24);
-    mg.add(body, lip, coreF, brk);
+    coreF.position.set(0, 0, 0.175);
+    mg.add(body, lip, coreF);
     root.add(mg);
     rig.mouthGroups.push(mg);
   }
+  mBevel.dispose();
 
-  // --- TRACK: RANGE (R1..R5 segmented .10-thick collars, 12 segments each, 1 pooled InstancedMesh) ---
-  rig.rangeCollarsInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.16, 0.10, 0.10), MAT.trackRange, 60);
+  // --- TRACK: RANGE (R1..R5 beveled segmented collars, 12 segments each, 1 pooled InstancedMesh) ---
+  const rSegGeo = ensureVertexAO(
+    makeBevelProfile([[-0.08, -0.05], [0.08, -0.05], [0.068, 0.05], [-0.068, 0.05]], 0.10, 0.014),
+    0.72, 1.06, 0.18
+  );
+  rig.rangeCollarsInst = new THREE.InstancedMesh(rSegGeo, MAT.trackRange, 60);
   rig.rangeCollarsInst.castShadow = true;
   rig.rangeCollarsInst.receiveShadow = true;
   root.add(rig.rangeCollarsInst);
 
-  // --- TRACK: CRIT (C1..C6 fractured iron plates .18 x .40 alternating left/right upward) ---
-  const cPlateGeo = new THREE.BoxGeometry(0.18, 0.40, 0.07);
+  // --- TRACK: CRIT (C1..C6 beveled fractured iron plates .18 x .40 alternating left/right upward) ---
+  const cPlateGeo = normalizeBoxUV(
+    makeBevelProfile([[-0.072, -0.20], [0.072, -0.20], [0.095, -0.10], [0.095, 0.12], [0.065, 0.20], [-0.065, 0.20], [-0.095, 0.12], [-0.095, -0.10]], 0.075, 0.015)
+  );
   for (let i = 0; i < 6; i++) {
     const side = i % 2 === 0 ? -1 : 1;
     const tier = Math.floor(i / 2);
@@ -1998,54 +2307,196 @@ function buildFurnaceRig() {
   }
 
   // --- WHOLE-TOWER MILESTONES (T5, T10, T15, T20, and Epoch T>20 reforge) ---
-  // T5 (1.65 body): Four tapered furnace walls (open front!), heavy front arch
-  const wL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.18, 0.88), MAT.trackMile);
-  wL.position.set(-0.46, 0.90, -0.08); wL.rotation.z = -0.07; wL.castShadow = true;
-  const wR = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.18, 0.88), MAT.trackMile);
-  wR.position.set( 0.46, 0.90, -0.08); wR.rotation.z =  0.07; wR.castShadow = true;
-  const wB = new THREE.Mesh(new THREE.BoxGeometry(0.96, 1.24, 0.18), MAT.ironBase);
-  wB.position.set(0, 0.92, -0.46); wB.rotation.x = 0.06; wB.castShadow = true;
-  const wTop = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.18, 0.80), MAT.ashRecess);
-  wTop.position.set(0, 1.54, -0.12); wTop.castShadow = true;
-  // Heavy front arch (2 pillars + 3 rotated lintel boxes; open front never hides heart)
-  const aP1 = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.10, 0.22), MAT.trackMile); aP1.position.set(-0.44, 0.86, 0.34); aP1.castShadow = true;
-  const aP2 = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.10, 0.22), MAT.trackMile); aP2.position.set( 0.44, 0.86, 0.34); aP2.castShadow = true;
-  const aL1 = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.16, 0.24), MAT.trackMile); aL1.position.set(-0.28, 1.44, 0.34); aL1.rotation.z = 0.26;
-  const aL2 = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.16, 0.24), MAT.trackMile); aL2.position.set( 0.28, 1.44, 0.34); aL2.rotation.z = -0.26;
-  const aL3 = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.20, 0.26), MAT.ironBase);  aL3.position.set( 0.00, 1.55, 0.34);
-  rig.m5Group.add(wL, wR, wB, wTop, aP1, aP2, aL1, aL2, aL3);
+  // T5 (1.65 body): Four tapered riveted furnace walls (open front!) + gothic pointed front arch + rivets
+  const m5WallMesh = new THREE.Mesh(fPart([
+    // Left & right tapered furnace walls with recessed panels and iron strap ribs
+    { geo: makeTaperBox(0.20, 0.90, 0.16, 0.82, 1.18), pos: [-0.46, 0.90, -0.08], rot: [0, 0, -0.07] },
+    { geo: makeTaperBox(0.20, 0.90, 0.16, 0.82, 1.18), pos: [ 0.46, 0.90, -0.08], rot: [0, 0,  0.07] },
+    // Horizontal iron band straps on side walls
+    { geo: uBox, pos: [-0.55, 0.62, -0.08], rot: [0, 0, -0.07], scale: [0.045, 0.08, 0.88], shade: 0.86 },
+    { geo: uBox, pos: [-0.52, 1.18, -0.08], rot: [0, 0, -0.07], scale: [0.045, 0.08, 0.84], shade: 1.04 },
+    { geo: uBox, pos: [ 0.55, 0.62, -0.08], rot: [0, 0,  0.07], scale: [0.045, 0.08, 0.88], shade: 0.86 },
+    { geo: uBox, pos: [ 0.52, 1.18, -0.08], rot: [0, 0,  0.07], scale: [0.045, 0.08, 0.84], shade: 1.04 },
+    // Heavy front gothic arch pillars with capitals & stepped bases (open front never hides heart!)
+    { geo: makeTaperBox(0.18, 0.24, 0.15, 0.21, 1.10), pos: [-0.44, 0.86, 0.34] },
+    { geo: makeTaperBox(0.18, 0.24, 0.15, 0.21, 1.10), pos: [ 0.44, 0.86, 0.34] },
+    { geo: uBox, pos: [-0.44, 0.34, 0.34], scale: [0.22, 0.11, 0.28], shade: 0.78 },
+    { geo: uBox, pos: [ 0.44, 0.34, 0.34], scale: [0.22, 0.11, 0.28], shade: 0.78 },
+    { geo: uBox, pos: [-0.44, 1.38, 0.34], scale: [0.21, 0.10, 0.26], shade: 1.06 },
+    { geo: uBox, pos: [ 0.44, 1.38, 0.34], scale: [0.21, 0.10, 0.26], shade: 1.06 },
+    // Five-voussoir pointed arch lintel
+    { geo: makeBevelProfile([[-0.18, -0.075], [0.18, -0.075], [0.16, 0.08], [-0.16, 0.08]], 0.24, 0.016), pos: [-0.30, 1.44, 0.34], rot: [0, 0,  0.30] },
+    { geo: makeBevelProfile([[-0.18, -0.075], [0.18, -0.075], [0.16, 0.08], [-0.16, 0.08]], 0.24, 0.016), pos: [ 0.30, 1.44, 0.34], rot: [0, 0, -0.30] },
+    { geo: makeBevelProfile([[-0.14, -0.075], [0.14, -0.075], [0.12, 0.08], [-0.12, 0.08]], 0.25, 0.016), pos: [-0.14, 1.52, 0.35], rot: [0, 0,  0.14] },
+    { geo: makeBevelProfile([[-0.14, -0.075], [0.14, -0.075], [0.12, 0.08], [-0.12, 0.08]], 0.25, 0.016), pos: [ 0.14, 1.52, 0.35], rot: [0, 0, -0.14] }
+  ], 0.68, 1.06, 0.18), MAT.trackMile);
+  m5WallMesh.castShadow = true; m5WallMesh.receiveShadow = true;
+
+  const m5IronMesh = new THREE.Mesh(fPart([
+    { geo: makeTaperBox(0.98, 0.20, 0.90, 0.16, 1.24), pos: [0, 0.92, -0.46], rot: [0.06, 0, 0] },
+    { geo: makeTaperBox(0.20, 0.30, 0.28, 0.32, 0.26), pos: [0, 1.57, 0.36], shade: 1.08 }, // prominent iron arch keystone
+    { geo: uBox, pos: [-0.46, 0.92, -0.46], scale: [0.14, 1.24, 0.24], shade: 0.84 }, // rear corner buttresses
+    { geo: uBox, pos: [ 0.46, 0.92, -0.46], scale: [0.14, 1.24, 0.24], shade: 0.84 }
+  ], 0.68, 1.06, 0.18), MAT.ironBase);
+  m5IronMesh.castShadow = true;
+
+  const wTop = new THREE.Mesh(fPart([
+    { geo: makeTaperBox(0.98, 0.82, 0.92, 0.76, 0.16), pos: [0, 1.54, -0.12] },
+    { geo: uBox, pos: [0, 1.62, -0.12], scale: [1.04, 0.055, 0.86], shade: 1.06 } // stepped cornice ledge
+  ], 0.70, 1.04, 0.16), MAT.ashRecess);
+  wTop.castShadow = true;
+
+  // Instanced rivets across T5 furnace plates & front arch
+  const m5Rivets = [];
+  for (const s of [-1, 1]) {
+    for (let ry = 0.50; ry <= 1.28; ry += 0.26) {
+      m5Rivets.push([s * 0.44, ry, 0.46, 0, 0, 1, 1.0]);
+      m5Rivets.push([s * 0.56, ry, 0.18, s, 0, 0, 0.95]);
+      m5Rivets.push([s * 0.56, ry, -0.32, s, 0, 0, 0.95]);
+    }
+    m5Rivets.push([s * 0.28, 1.47, 0.47, 0, 0.2, 1, 1.0]);
+  }
+  m5Rivets.push([0, 1.62, 0.51, 0, 0.1, 1, 1.15]);
+  rig.m5Group.add(m5WallMesh, m5IronMesh, wTop, makeRivetBatch(m5Rivets, MAT.ashBase));
   root.add(rig.m5Group);
 
-  // T10 (2.10 body): Rear chimney (open 8-sided tube r=0.16), ribbed vaulted chamber, 2 side reservoirs (r=0.18 x 0.55)
-  const chimney = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.19, 1.15, 8, 1, true), MAT.ironBase);
-  chimney.material.side = THREE.DoubleSide;
-  chimney.position.set(0, 1.54, -0.42); chimney.castShadow = true;
-  const vaultL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.54, 0.64), MAT.trackMile); vaultL.position.set(-0.34, 1.78, -0.14); vaultL.rotation.z = -0.24;
-  const vaultR = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.54, 0.64), MAT.trackMile); vaultR.position.set( 0.34, 1.78, -0.14); vaultR.rotation.z =  0.24;
-  const vaultCap = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.16, 0.62), MAT.ironBase); vaultCap.position.set(0, 2.04, -0.16);
-  const resGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.55, 8);
-  const resL = new THREE.Mesh(resGeo, MAT.ashRecess); resL.position.set(-0.62, 0.85, -0.34); resL.castShadow = true;
-  const resR = new THREE.Mesh(resGeo, MAT.ashRecess); resR.position.set( 0.62, 0.85, -0.34); resR.castShadow = true;
-  rig.m10Group.add(chimney, vaultL, vaultR, vaultCap, resL, resR);
+  // T10 (2.10 body): Rear chimney with articulated storm cowl, ribbed vaulted chamber, 2 domed side reservoirs
+  const chimLathe = makeLatheShell([
+    [0.14, 0.0], [0.205, 0.0], [0.185, 0.48], [0.21, 0.50], [0.21, 0.55], [0.175, 0.56],
+    [0.16, 1.04], [0.205, 1.08], [0.205, 1.15], [0.135, 1.15], [0.135, 0.08]
+  ], 8);
+  const cowlCapLathe = makeLatheShell([
+    [0.24, 0.0], [0.26, 0.04], [0.16, 0.13], [0.06, 0.19], [0.01, 0.20], [0.01, 0.15], [0.20, 0.02]
+  ], 8);
+  const chimParts = [
+    { geo: chimLathe, pos: [0, 0.96, -0.42] },
+    // Articulated chimney storm cowl: 4 support struts + louvered collar + peaked cap + weather-vane fin
+    { geo: cowlCapLathe, pos: [0, 2.24, -0.42], shade: 1.06 },
+    { geo: uBox, pos: [0, 2.43, -0.42], scale: [0.04, 0.14, 0.22], shade: 1.08 }, // cowl weather fin
+    { geo: uBox, pos: [-0.17, 2.18, -0.42], rot: [0, 0, -0.24], scale: [0.04, 0.20, 0.05], shade: 0.85 },
+    { geo: uBox, pos: [ 0.17, 2.18, -0.42], rot: [0, 0,  0.24], scale: [0.04, 0.20, 0.05], shade: 0.85 },
+    { geo: uBox, pos: [0, 2.18, -0.25], rot: [ 0.24, 0, 0], scale: [0.05, 0.20, 0.04], shade: 0.85 },
+    { geo: uBox, pos: [0, 2.18, -0.59], rot: [-0.24, 0, 0], scale: [0.05, 0.20, 0.04], shade: 0.85 },
+    // Vault ridge cap beam
+    { geo: makeTaperBox(0.64, 0.64, 0.54, 0.56, 0.16), pos: [0, 2.04, -0.16] },
+    { geo: uBox, pos: [0, 2.12, -0.16], scale: [0.18, 0.08, 0.68], shade: 1.06 }
+  ];
+  const m10IronMesh = new THREE.Mesh(fPart(chimParts, 0.68, 1.08, 0.18), MAT.ironBase);
+  m10IronMesh.castShadow = true;
+  chimLathe.dispose(); cowlCapLathe.dispose();
+
+  // Ribbed vaulted chamber slopes
+  const m10VaultMesh = new THREE.Mesh(fPart([
+    { geo: makeTaperBox(0.16, 0.64, 0.12, 0.58, 0.54), pos: [-0.34, 1.78, -0.14], rot: [0, 0, -0.24] },
+    { geo: makeTaperBox(0.16, 0.64, 0.12, 0.58, 0.54), pos: [ 0.34, 1.78, -0.14], rot: [0, 0,  0.24] },
+    { geo: uBox, pos: [-0.38, 1.78,  0.10], rot: [0, 0, -0.24], scale: [0.06, 0.56, 0.08], shade: 1.06 },
+    { geo: uBox, pos: [-0.38, 1.78, -0.14], rot: [0, 0, -0.24], scale: [0.06, 0.56, 0.08], shade: 1.04 },
+    { geo: uBox, pos: [-0.38, 1.78, -0.38], rot: [0, 0, -0.24], scale: [0.06, 0.56, 0.08], shade: 0.94 },
+    { geo: uBox, pos: [ 0.38, 1.78,  0.10], rot: [0, 0,  0.24], scale: [0.06, 0.56, 0.08], shade: 1.06 },
+    { geo: uBox, pos: [ 0.38, 1.78, -0.14], rot: [0, 0,  0.24], scale: [0.06, 0.56, 0.08], shade: 1.04 },
+    { geo: uBox, pos: [ 0.38, 1.78, -0.38], rot: [0, 0,  0.24], scale: [0.06, 0.56, 0.08], shade: 0.94 }
+  ], 0.70, 1.06, 0.18), MAT.trackMile);
+  m10VaultMesh.castShadow = true;
+
+  // Two domed pressurized side reservoirs (r=0.18 x 0.55) with iron hoops & feed pipes
+  const resLathe = makeLatheShell([
+    [0.01, -0.28], [0.13, -0.27], [0.18, -0.21], [0.18, -0.12], [0.20, -0.11], [0.20, -0.07],
+    [0.18, -0.06], [0.18, 0.08], [0.20, 0.09], [0.20, 0.13], [0.18, 0.14], [0.18, 0.21], [0.12, 0.27], [0.01, 0.28]
+  ], 8);
+  const m10ResMesh = new THREE.Mesh(fPart([
+    { geo: resLathe, pos: [-0.62, 0.85, -0.34] },
+    { geo: resLathe, pos: [ 0.62, 0.85, -0.34] },
+    { geo: uCyl8, pos: [-0.50, 0.96, -0.34], rot: [0, 0, Math.PI / 2], scale: [0.045, 0.22, 0.045], shade: 0.86 },
+    { geo: uCyl8, pos: [ 0.50, 0.96, -0.34], rot: [0, 0, Math.PI / 2], scale: [0.045, 0.22, 0.045], shade: 0.86 },
+    { geo: uBox, pos: [-0.62, 0.55, -0.34], scale: [0.22, 0.08, 0.22], shade: 0.76 },
+    { geo: uBox, pos: [ 0.62, 0.55, -0.34], scale: [0.22, 0.08, 0.22], shade: 0.76 }
+  ], 0.68, 1.06, 0.18), MAT.ashRecess);
+  m10ResMesh.castShadow = true;
+  resLathe.dispose();
+
+  const m10Rivets = [];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    m10Rivets.push([Math.cos(a) * 0.215, 1.49, -0.42 + Math.sin(a) * 0.215, Math.cos(a), 0, Math.sin(a), 0.9]);
+    m10Rivets.push([Math.cos(a) * 0.21, 2.08, -0.42 + Math.sin(a) * 0.21, Math.cos(a), 0, Math.sin(a), 0.9]);
+  }
+  for (const s of [-1, 1]) {
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      m10Rivets.push([s * 0.62 + Math.cos(a) * 0.205, 0.96, -0.34 + Math.sin(a) * 0.205, Math.cos(a), 0, Math.sin(a), 0.85]);
+    }
+  }
+  rig.m10Group.add(m10IronMesh, m10VaultMesh, m10ResMesh, makeRivetBatch(m10Rivets, MAT.ashBase));
   root.add(rig.m10Group);
 
   // Crown Root (anchors T15 & T20 cathedral architecture, grows up/back from lane, height <= 3.10)
   rig.crownRoot.position.set(0, 1.85, -0.18);
   root.add(rig.crownRoot);
 
-  // T15 (2.55 body): Paired exhaust stacks (gap >= 0.22), 3 broad crown fins (>= 0.14 thick), suspended octahedral crucible
-  const stackGeo = new THREE.CylinderGeometry(0.13, 0.15, 0.96, 8, 1, true);
-  const stL = new THREE.Mesh(stackGeo, MAT.ironBase); stL.position.set(-0.28, 0.22, -0.28); stL.castShadow = true;
-  const stR = new THREE.Mesh(stackGeo, MAT.ironBase); stR.position.set( 0.28, 0.22, -0.28); stR.castShadow = true;
-  // Open upper arch framing crucible (>=35% negative space)
-  const crArchL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.68, 0.16), MAT.trackMile); crArchL.position.set(-0.38, 0.36, 0.02);
-  const crArchR = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.68, 0.16), MAT.trackMile); crArchR.position.set( 0.38, 0.36, 0.02);
-  const crArchT = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.14, 0.18), MAT.trackMile); crArchT.position.set(0, 0.72, 0.02);
-  // Suspended glowing octahedral crucible inside open arch
+  // T15 (2.55 body): Paired flanged exhaust stacks, open gothic arch, forged crucible chains + cradle, 3 beveled crown fins
+  const stackLathe = makeLatheShell([
+    [0.10, -0.48], [0.16, -0.48], [0.15, -0.04], [0.175, -0.02], [0.175, 0.04], [0.14, 0.06],
+    [0.13, 0.42], [0.165, 0.45], [0.165, 0.50], [0.105, 0.50], [0.105, -0.40]
+  ], 8);
+  // Forged crucible chains: 4 articulated link runs from open arch corners down to iron gimbal ring around crucible
+  const chainLinkGeo = makeTaperBox(0.032, 0.018, 0.032, 0.018, 0.072);
+  const stackAndChainParts = [
+    { geo: stackLathe, pos: [-0.28, 0.22, -0.28] },
+    { geo: stackLathe, pos: [ 0.28, 0.22, -0.28] },
+    // Slash-cut deflecting exhaust cowls atop twin stacks
+    { geo: makeTaperBox(0.20, 0.20, 0.14, 0.14, 0.08), pos: [-0.28, 0.77, -0.28], rot: [0, 0,  0.22], shade: 1.06 },
+    { geo: makeTaperBox(0.20, 0.20, 0.14, 0.14, 0.08), pos: [ 0.28, 0.77, -0.28], rot: [0, 0, -0.22], shade: 1.06 },
+    // Iron gimbal cradle ring framing suspended crucible
+    { geo: makeLatheShell([[0.25, -0.028], [0.29, -0.028], [0.29, 0.028], [0.25, 0.028], [0.25, -0.028]], 8), pos: [0, 0.42, 0.02], shade: 0.96 }
+  ];
+  // 4 forged crucible chains (2 upper diagonal from arch span to gimbal ring + 2 lower stabilizer chains from piers!)
+  const addChain = (p0, p1, links) => {
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+    const rotZ = -Math.atan2(dx, dy);
+    const rotX = Math.atan2(dz, Math.hypot(dx, dy));
+    for (let k = 0; k < links; k++) {
+      const t = (k + 0.5) / links;
+      stackAndChainParts.push({
+        geo: chainLinkGeo,
+        pos: [p0[0] + dx * t, p0[1] + dy * t, p0[2] + dz * t],
+        rot: [rotX, (k % 2) * (Math.PI * 0.5), rotZ],
+        shade: k % 2 === 0 ? 1.02 : 0.78
+      });
+    }
+  };
+  addChain([-0.33, 0.68, 0.02], [-0.22, 0.44, 0.02], 5);
+  addChain([ 0.33, 0.68, 0.02], [ 0.22, 0.44, 0.02], 5);
+  addChain([-0.33, 0.22, 0.02], [-0.23, 0.39, 0.02], 4);
+  addChain([ 0.33, 0.22, 0.02], [ 0.23, 0.39, 0.02], 4);
+  const m15IronMesh = new THREE.Mesh(fPart(stackAndChainParts, 0.68, 1.08, 0.18), MAT.ironBase);
+  m15IronMesh.castShadow = true;
+  stackLathe.dispose(); chainLinkGeo.dispose();
+
+  // Open gothic crucible arch (>= 35% negative space!)
+  const m15ArchMesh = new THREE.Mesh(fPart([
+    { geo: makeTaperBox(0.16, 0.18, 0.13, 0.15, 0.68), pos: [-0.38, 0.36, 0.02] },
+    { geo: makeTaperBox(0.16, 0.18, 0.13, 0.15, 0.68), pos: [ 0.38, 0.36, 0.02] },
+    { geo: uBox, pos: [-0.38, 0.04, 0.02], scale: [0.20, 0.08, 0.22], shade: 0.78 },
+    { geo: uBox, pos: [ 0.38, 0.04, 0.02], scale: [0.20, 0.08, 0.22], shade: 0.78 },
+    { geo: makeBevelProfile([[-0.24, -0.06], [0.24, -0.06], [0.20, 0.075], [-0.20, 0.075]], 0.18, 0.014), pos: [-0.22, 0.71, 0.02], rot: [0, 0,  0.14] },
+    { geo: makeBevelProfile([[-0.24, -0.06], [0.24, -0.06], [0.20, 0.075], [-0.20, 0.075]], 0.18, 0.014), pos: [ 0.22, 0.71, 0.02], rot: [0, 0, -0.14] },
+    { geo: makeTaperBox(0.14, 0.21, 0.20, 0.23, 0.17), pos: [0, 0.75, 0.02], shade: 1.08 }
+  ], 0.70, 1.08, 0.18), MAT.trackMile);
+  m15ArchMesh.castShadow = true;
+
+  // Suspended glowing octahedral crucible inside open arch & iron chains
   rig.crucibleMesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), rig.crucibleMat);
   rig.crucibleMesh.position.set(0, 0.42, 0.02);
-  // Three broad crown fins (>= 0.14 thick)
-  const finGeo = new THREE.BoxGeometry(0.16, 0.62, 0.30);
+
+  // Three broad crown fins with beveled swept gothic profiles (>= 0.14 thick, radial along +X!)
+  const finProfile = makeBevelProfile([
+    [-0.14, -0.31], [0.15, -0.31], [0.16, -0.06], [0.09, 0.16], [0.02, 0.31], [-0.07, 0.24], [-0.12, 0.04]
+  ], 0.16, 0.018);
+  const finGeo = fPart([
+    { geo: finProfile, pos: [0, 0, 0] },
+    { geo: uBox, pos: [0.01, -0.22, 0], scale: [0.26, 0.065, 0.19], shade: 0.84 }
+  ], 0.68, 1.08, 0.20);
+  finProfile.dispose();
   for (let i = 0; i < 3; i++) {
     const a = (i / 3) * Math.PI * 2 + Math.PI / 2;
     const fin = new THREE.Mesh(finGeo, MAT.trackMile);
@@ -2055,15 +2506,41 @@ function buildFurnaceRig() {
     rig.m15Group.add(fin);
     rig.crownFins.push(fin);
   }
-  rig.m15Group.add(stL, stR, crArchL, crArchR, crArchT, rig.crucibleMesh);
+  const m15Rivets = [
+    [-0.38, 0.22, 0.11, 0, 0, 1, 0.9], [0.38, 0.22, 0.11, 0, 0, 1, 0.9],
+    [-0.38, 0.52, 0.11, 0, 0, 1, 0.9], [0.38, 0.52, 0.11, 0, 0, 1, 0.9],
+    [0, 0.76, 0.13, 0, 0, 1, 1.05], [-0.28, 0.23, -0.11, 0, 0, 1, 0.9], [0.28, 0.23, -0.11, 0, 0, 1, 0.9]
+  ];
+  rig.m15Group.add(m15IronMesh, m15ArchMesh, rig.crucibleMesh, makeRivetBatch(m15Rivets, MAT.ashBase));
   rig.crownRoot.add(rig.m15Group);
 
-  // T20 (2.80 body) & Epoch T>20 reforge: Open cathedral crown collar + 6 hinged buttress tips
+  // T20 (2.80 body) & Epoch T>20 reforge: Castellated riveted crown collar + 6 beveled gothic buttress pinnacles
   rig.crownCollar.position.set(0, 0.68, 0);
-  const cColMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.50, 0.12, 6, 1, true), MAT.ironBase);
+  const cColMesh = new THREE.Mesh(
+    ensureVertexAO(makeLatheShell([
+      [0.42, -0.06], [0.52, -0.06], [0.52, -0.02], [0.49, -0.01], [0.48, 0.03], [0.51, 0.04],
+      [0.49, 0.07], [0.41, 0.07], [0.42, -0.06]
+    ], 12), 0.70, 1.08, 0.18),
+    MAT.ironBase
+  );
   rig.crownCollar.add(cColMesh);
-  const butGeo = new THREE.BoxGeometry(0.15, 0.54, 0.16);
-  butGeo.translate(0, 0.27, 0);
+  const m20Rivets = [];
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    m20Rivets.push([Math.cos(a) * 0.51, 0.01, Math.sin(a) * 0.51, Math.cos(a), 0, Math.sin(a), 0.92]);
+  }
+  rig.crownCollar.add(makeRivetBatch(m20Rivets, MAT.ashBase));
+
+  // Beveled gothic buttress pinnacle fin (pivoted at base y=0, height ~0.56)
+  const butProf = makeBevelProfile([
+    [-0.085, 0.0], [0.085, 0.0], [0.092, 0.18], [0.055, 0.42], [0.0, 0.56], [-0.055, 0.42], [-0.080, 0.16]
+  ], 0.15, 0.016);
+  const butGeo = fPart([
+    { geo: butProf, pos: [0, 0, 0] },
+    { geo: uBox, pos: [0, 0.16, 0], scale: [0.19, 0.05, 0.18], shade: 0.86 },
+    { geo: uBox, pos: [0, 0.36, 0], scale: [0.13, 0.042, 0.16], shade: 1.06 }
+  ], 0.68, 1.08, 0.20);
+  butProf.dispose();
   for (let i = 0; i < 6; i++) {
     const a = (i / 6) * Math.PI * 2;
     const piv = new THREE.Group();
@@ -2078,6 +2555,7 @@ function buildFurnaceRig() {
   rig.m20Group.add(rig.crownCollar);
   rig.crownRoot.add(rig.m20Group);
 
+  uBox.dispose(); uCyl8.dispose();
   return rig;
 }
 
@@ -2099,8 +2577,9 @@ function applyFurnaceState() {
   rig.archLeft.position.set(-(mouthW * 0.5 + 0.07), 0.02, 0.10);
   rig.archRight.scale.set(0.10, 0.38, 0.18);
   rig.archRight.position.set( (mouthW * 0.5 + 0.07), 0.02, 0.10);
-  rig.archTop.scale.set(mouthW + 0.24, 0.10, 0.20);
+  rig.archTop.scale.set(mouthW + 0.24, 0.16, 0.22);
   rig.archTop.position.set(0, 0.23, 0.10);
+  rig.heartGrate.scale.set(mouthW + 0.04, 1.0, 1.0);
   rig.heartGroup.userData.heartScale = heartScale;
 
   // DAMAGE modules
@@ -2197,15 +2676,17 @@ function applyFurnaceState() {
     rig.crownCollar.rotation.y = 0;
   }
 
-  // Engraved Foundation Seal (derived solely from meta.perm and meta.reboots)
+  // Engraved Foundation Seal (derived solely from meta.perm and meta.reboots, instanced)
   for (let i = 0; i < 6; i++) {
     const owned = meta.perm[PERM_KEYS[i]] > 0;
-    rig.sealWedges[i].material = owned ? MAT.sealOwned : MAT.sealRecess;
+    rig.sealWedgesInst.setColorAt(i, _cTmp.setHex(owned ? C.fire : 0x242833));
   }
+  if (rig.sealWedgesInst.instanceColor) rig.sealWedgesInst.instanceColor.needsUpdate = true;
   const modTicks = meta.reboots % 12;
   for (let i = 0; i < 12; i++) {
-    rig.sealTicks[i].material = i < modTicks ? MAT.sealTick : MAT.sealRecess;
+    rig.sealTicksInst.setColorAt(i, _cTmp.setHex(i < modTicks ? C.fire : 0x242833));
   }
+  if (rig.sealTicksInst.instanceColor) rig.sealTicksInst.instanceColor.needsUpdate = true;
   drawSealNumeral(meta.reboots);
 }
 
@@ -2226,13 +2707,13 @@ function startRelightRitual() {
   const T = totalRanks();
   const shellH = T >= 20 ? 2.5 : T >= 15 ? 2.2 : T >= 10 ? 1.8 : T >= 5 ? 1.4 : 0.95;
   // Open-front twin iron shells so the compressing .10-radius ember stays clearly visible
-  const sideGeo = new THREE.BoxGeometry(0.24, shellH, 0.72);
+  const sideGeo = ensureVertexAO(new THREE.BoxGeometry(0.24, shellH, 0.72), 0.72, 1.05, 0.14);
   const sL = new THREE.Mesh(sideGeo, MAT.ironBase); sL.position.set(-0.38, 0.25 + shellH * 0.5, -0.04);
   const sR = new THREE.Mesh(sideGeo, MAT.ironBase); sR.position.set( 0.38, 0.25 + shellH * 0.5, -0.04);
-  const sB = new THREE.Mesh(new THREE.BoxGeometry(0.84, shellH, 0.22), MAT.ashRecess); sB.position.set(0, 0.25 + shellH * 0.5, -0.36);
+  const sB = new THREE.Mesh(ensureVertexAO(new THREE.BoxGeometry(0.84, shellH, 0.22), 0.72, 1.05, 0.14), MAT.ashRecess); sB.position.set(0, 0.25 + shellH * 0.5, -0.36);
   relightShell.add(sL, sR, sB);
   if (T >= 15) {
-    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.44, 0.48, 6, 1, true), MAT.ashBase);
+    const crown = new THREE.Mesh(ensureVertexAO(new THREE.CylinderGeometry(0.56, 0.44, 0.48, 6, 1, true), 0.72, 1.05, 0.14), MAT.ashBase);
     crown.position.y = 0.25 + shellH + 0.22;
     relightShell.add(crown);
   }
@@ -2277,55 +2758,135 @@ function makeInstancedEnemyMat(isBoss = false) {
     color: 0xffffff,
     vertexColors: true,
     roughness: 0.80,
-    metalness: isBoss ? 0.18 : 0.0,
+    metalness: isBoss ? 0.22 : 0.04,
     flatShading: true
   });
-  mat.customProgramCacheKey = () => (isBoss ? 'kh-enemy-boss' : 'kh-enemy');
+  mat.customProgramCacheKey = () => (isBoss ? 'kh-enemy-boss-v3' : 'kh-enemy-v3');
   mat.onBeforeCompile = sh => {
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', `#include <common>
-        attribute float aEmit;
-        attribute vec3 aEmitCol;
-        attribute float aPartId;
+        attribute vec4 aEmitData;
+        attribute vec4 aHipPart;
+        attribute vec3 aKnee;
         attribute float aInstHit;
         attribute float aInstPhase;
+        attribute vec2 aInstAnim;
         varying float vEmit;
         varying vec3 vEmitCol;
         varying float vInstHit;
         varying float vInstPhase;
+        varying float vInstSeed;
         varying float vPartId;
         varying vec3 vLocalP;
+        vec3 khRotX(vec3 v, float a) {
+          float c = cos(a), s = sin(a);
+          return vec3(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
+        }
+        vec3 khRotZ(vec3 v, float a) {
+          float c = cos(a), s = sin(a);
+          return vec3(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+        }
       `)
       .replace('#include <begin_vertex>', `#include <begin_vertex>
-        vEmit = aEmit;
-        vEmitCol = aEmitCol;
+        vec3 aHip = aHipPart.xyz;
+        float aPartId = aHipPart.w;
+        float aInstGait = aInstAnim.x;
+        float aInstSeed = aInstAnim.y;
+        vEmit = aEmitData.a;
+        vEmitCol = aEmitData.rgb;
         vInstHit = aInstHit;
         vInstPhase = aInstPhase;
+        vInstSeed = aInstSeed;
         vPartId = aPartId;
         vLocalP = position;
         ${isBoss ? `
-          // Winter Bell 2s breath: 4 skirt plates hinge outward 8 deg (0.1396 rad)
-          float openAng = max(0.0, sin(aInstPhase)) * 0.1396;
-          if (aPartId > 0.5 && aPartId < 4.5) {
-            float hingeY = 1.05;
-            vec3 lp = transformed - vec3(0.0, hingeY, 0.0);
-            float ca = cos(openAng), sa = sin(openAng);
-            if (aPartId < 1.5) { // +Z plate
-              lp = vec3(lp.x, lp.y * ca - lp.z * sa, lp.y * sa + lp.z * ca);
-            } else if (aPartId < 2.5) { // -Z plate
-              lp = vec3(lp.x, lp.y * ca + lp.z * sa, -lp.y * sa + lp.z * ca);
-            } else if (aPartId < 3.5) { // +X plate
-              lp = vec3(lp.x * ca - lp.y * sa, lp.x * sa + lp.y * ca, lp.z);
-            } else { // -X plate
-              lp = vec3(lp.x * ca + lp.y * sa, -lp.x * sa + lp.y * ca, lp.z);
+          float bossBob = abs(sin(aInstGait)) * 0.038;
+          float bossRoll = sin(aInstGait) * 0.026;
+          if (aPartId > 10.5) {
+            // 4 heavy 2-segment walker legs: 11/12 FL (0), 13/14 FR (pi), 15/16 RL (pi), 17/18 RR (0)
+            float lph = aInstGait + ((aPartId > 12.5 && aPartId < 16.5) ? 3.14159265 : 0.0);
+            float hipA = sin(lph) * 0.24;
+            float kneeA = max(0.0, cos(lph)) * 0.34;
+            float isShin = mod(floor(aPartId + 0.5), 2.0) < 0.5 ? 1.0 : 0.0;
+            vec3 lp = transformed;
+            if (isShin > 0.5) lp = khRotX(lp - aKnee, kneeA) + aKnee;
+            transformed = khRotX(lp - aHip, hipA) + aHip;
+            transformed.y = max(0.0, transformed.y + bossBob * 0.45);
+          } else {
+            if (aPartId > 9.5 && aPartId < 10.5) {
+              // Seeded asymmetric frost crystal wear on bell crown/rim
+              float wh = fract(sin(aInstSeed * 91.7 + aHip.x * 37.3 + aHip.z * 19.1) * 43758.5453);
+              float sc = wh < 0.30 ? (0.45 + wh) : (wh > 0.72 ? (1.15 + (wh - 0.72) * 0.6) : 1.0);
+              transformed = (transformed - aHip) * sc + aHip;
+            } else if (aPartId > 0.5 && aPartId < 4.5) {
+              // Winter Bell 2s breath: 4 flared skirt plates hinge outward 8 deg (0.1396 rad)
+              float openAng = max(0.0, sin(aInstPhase)) * 0.1396;
+              float hingeY = 1.04;
+              vec3 lp = transformed - vec3(0.0, hingeY, 0.0);
+              float ca = cos(openAng), sa = sin(openAng);
+              if (aPartId < 1.5) { // +Z plate opens outward (+Z)
+                lp = vec3(lp.x, lp.y * ca + lp.z * sa, -lp.y * sa + lp.z * ca);
+              } else if (aPartId < 2.5) { // -Z plate opens outward (-Z)
+                lp = vec3(lp.x, lp.y * ca - lp.z * sa,  lp.y * sa + lp.z * ca);
+              } else if (aPartId < 3.5) { // +X plate opens outward (+X)
+                lp = vec3(lp.x * ca - lp.y * sa, lp.x * sa + lp.y * ca, lp.z);
+              } else { // -X plate opens outward (-X)
+                lp = vec3(lp.x * ca + lp.y * sa, -lp.x * sa + lp.y * ca, lp.z);
+              }
+              transformed = lp + vec3(0.0, hingeY, 0.0);
+            } else if (aPartId > 4.5 && aPartId < 5.5) {
+              // Broad hanging iron clapper swings unmistakably as a rigid pendulum from upper bell vault (aHip)
+              float swZ = sin(aInstPhase * 1.5) * 0.42;
+              float swX = cos(aInstPhase * 0.75) * 0.14;
+              vec3 cp = transformed - aHip;
+              cp = khRotZ(khRotX(cp, swX), swZ);
+              transformed = cp + aHip;
             }
-            transformed = lp + vec3(0.0, hingeY, 0.0);
-          } else if (aPartId > 4.5 && aPartId < 5.5) {
-            // Broad hanging clapper gently tolls
-            float sw = sin(aInstPhase * 1.5) * 0.10;
-            transformed.x += sw * (1.0 - transformed.y);
+            // Heavy body heave + subtle marching tolling sway
+            transformed = khRotZ(transformed - vec3(0.0, 0.9, 0.0), bossRoll) + vec3(0.0, 0.9 + bossBob, 0.0);
           }
-        ` : ''}
+        ` : `
+          float strideBob = abs(sin(aInstGait)) * 0.032;
+          float cantZ = (aInstSeed - 0.5) * 0.09;
+          if (aPartId > 0.5 && aPartId < 8.5) {
+            // 2-segment jointed legs: 1/2 L (0), 3/4 R (pi), 5/6 RL (pi), 7/8 RR (0)
+            float lph = aInstGait + ((aPartId > 2.5 && aPartId < 6.5) ? 3.14159265 : 0.0);
+            float hipA = sin(lph) * 0.42;
+            float kneeA = max(0.0, cos(lph)) * 0.52;
+            float isShin = mod(floor(aPartId + 0.5), 2.0) < 0.5 ? 1.0 : 0.0;
+            vec3 lp = transformed;
+            if (isShin > 0.5) lp = khRotX(lp - aKnee, kneeA) + aKnee;
+            transformed = khRotX(lp - aHip, hipA) + aHip;
+            transformed.y = max(0.0, transformed.y + strideBob * 0.4);
+          } else if (aPartId > 10.5 && aPartId < 14.5) {
+            // 2-segment jointed biped arms: 11/12 L (pi), 13/14 R (0); forward elbow bend
+            float aph = aInstGait + (aPartId < 12.5 ? 3.14159265 : 0.0);
+            float shA = sin(aph) * 0.36;
+            float elA = -max(0.0, sin(aph)) * 0.34;
+            float isFore = mod(floor(aPartId + 0.5), 2.0) < 0.5 ? 1.0 : 0.0;
+            vec3 lp = transformed;
+            if (isFore > 0.5) lp = khRotX(lp - aKnee, elA) + aKnee;
+            transformed = khRotX(lp - aHip, shA) + aHip;
+            transformed.y += strideBob;
+          } else if (aPartId > 8.5 && aPartId < 9.5) {
+            // Ash Wraith floating shoulder shards & jagged hem tassels
+            float hov = sin(aInstGait + aHip.x * 5.2 + aInstSeed * 6.28318) * 0.042;
+            float drift = cos(aInstGait * 0.75 + aHip.z * 4.5 + aInstSeed * 6.28318) * 0.018;
+            transformed.y += hov;
+            transformed.x += drift;
+          } else {
+            if (aPartId > 9.5 && aPartId < 10.5) {
+              // Seeded asymmetric ice-crystal clusters & chipped armor wear
+              float wh = fract(sin(aInstSeed * 91.7 + aHip.x * 37.3 + aHip.z * 19.1) * 43758.5453);
+              float sc = wh < 0.28 ? (0.35 + wh * 1.1) : (wh > 0.70 ? (1.16 + (wh - 0.70) * 0.7) : 1.0);
+              vec3 wp = (transformed - aHip) * sc;
+              wp = khRotZ(wp, (wh - 0.5) * 0.28);
+              transformed = wp + aHip;
+            }
+            // Torso / head / armor subtle stride bob + per-instance weathered cant
+            transformed = khRotZ(transformed - vec3(0.0, 0.35, 0.0), cantZ) + vec3(0.0, 0.35 + strideBob, 0.0);
+          }
+        `}
       `);
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', `#include <common>
@@ -2333,14 +2894,20 @@ function makeInstancedEnemyMat(isBoss = false) {
         varying vec3 vEmitCol;
         varying float vInstHit;
         varying float vInstPhase;
+        varying float vInstSeed;
         varying float vPartId;
         varying vec3 vLocalP;
+      `)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        // Subtle deterministic per-instance weathering & wear variation (within contract palette)
+        float wear = sin(vLocalP.x * 13.0 + vInstSeed * 25.0) * cos(vLocalP.y * 11.0 - vLocalP.z * 9.0 + vInstSeed * 17.0);
+        diffuseColor.rgb *= (0.93 + 0.14 * (0.5 + 0.5 * wear)) * (0.94 + 0.12 * vInstSeed);
       `)
       .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
         float eBoost = 1.0;
         ${isBoss ? `
           float bellOpen = max(0.0, sin(vInstPhase));
-          if (vPartId > 5.5) eBoost = mix(1.0, 2.5, bellOpen); // violet 0.8 idle -> 2.0 opening
+          if (vPartId > 5.5 && vPartId < 6.5) eBoost = mix(1.0, 2.5, bellOpen); // violet 0.8 idle -> 2.0 opening
         ` : ''}
         totalEmissiveRadiance += vEmitCol * vEmit * eBoost;
         if (vInstHit > 1.01) {
@@ -2363,93 +2930,331 @@ const enemyBossMat = makeInstancedEnemyMat(true);
 function buildEnemyGeometries() {
   const b = new THREE.BoxGeometry(1, 1, 1);
   const oct = new THREE.OctahedronGeometry(1, 0);
-  const cone6 = new THREE.ConeGeometry(1, 1, 6, 1, true);
-  const cyl12 = new THREE.CylinderGeometry(0.46, 0.62, 0.92, 12, 1, true);
   const prism3 = new THREE.CylinderGeometry(0.24, 0.24, 1, 3);
   prism3.rotateX(Math.PI / 2);
+  prism3.rotateZ(Math.PI); // apex points UP into dorsal ice ridge for sleek predatory hound profile!
+  const temps = [b, oct, prism3];
+  const reg = g => { temps.push(g); return g; };
 
+  // Helper: add a 3-shard octahedron ice-crystal cluster anchored for asymmetric wear (partId = 10)
+  const addCrystals = (arr, x, y, z, sc, tiltX, tiltZ, col = C.frostHi, emit = 0, partId = 10) => {
+    const hip = [x, y, z];
+    arr.push(
+      { geo: oct, pos: [x, y, z], rot: [tiltX, 0.3, tiltZ], scale: [sc * 0.55, sc * 1.15, sc * 0.55], color: col, emit, emitCol: C.frost, aoBot: 0.72, aoTop: 1.12, facetAO: 0.18, partId, hip },
+      { geo: oct, pos: [x + sc * 0.32, y - sc * 0.12, z + sc * 0.16], rot: [tiltX + 0.35, 1.1, tiltZ - 0.42], scale: [sc * 0.38, sc * 0.78, sc * 0.38], color: C.frost, aoBot: 0.68, aoTop: 1.08, facetAO: 0.16, partId, hip },
+      { geo: oct, pos: [x - sc * 0.26, y - sc * 0.14, z - sc * 0.18], rot: [tiltX - 0.32, -0.8, tiltZ + 0.48], scale: [sc * 0.34, sc * 0.68, sc * 0.34], color: C.frostDeep, aoBot: 0.64, aoTop: 1.04, facetAO: 0.16, partId, hip }
+    );
+  };
+
+  // Helper: add a 2-segment jointed leg or arm with thigh + knee joint + shin + armor + foot/claw
+  const addLimb2Seg = (arr, o) => {
+    const { hip, knee, foot, thR, shR, thCol, shCol, accCol, thId, shId, footScale = [1, 1, 1], claw = false } = o;
+    const midT = [(hip[0] + knee[0]) * 0.5, (hip[1] + knee[1]) * 0.5, (hip[2] + knee[2]) * 0.5];
+    const dT = [knee[0] - hip[0], knee[1] - hip[1], knee[2] - hip[2]];
+    const lenT = Math.max(0.05, Math.hypot(dT[0], dT[1], dT[2]));
+    const rTx = -Math.atan2(dT[2], Math.max(0.001, -dT[1]));
+    const rTz =  Math.atan2(dT[0], Math.max(0.001, -dT[1]));
+
+    const midS = [(knee[0] + foot[0]) * 0.5, (knee[1] + foot[1]) * 0.5, (knee[2] + foot[2]) * 0.5];
+    const dS = [foot[0] - knee[0], foot[1] - knee[1], foot[2] - knee[2]];
+    const lenS = Math.max(0.05, Math.hypot(dS[0], dS[1], dS[2]));
+    const rSx = -Math.atan2(dS[2], Math.max(0.001, -dS[1]));
+    const rSz =  Math.atan2(dS[0], Math.max(0.001, -dS[1]));
+
+    const thGeo = reg(makeTaperBox(thR * 0.82, thR * 0.90, thR * 1.15, thR * 1.18, lenT));
+    const shGeo = reg(makeTaperBox(shR * 0.78, shR * 0.84, shR * 1.08, shR * 1.12, lenS));
+
+    // Upper segment (thigh / upper arm) + hip socket + knee knuckle
+    arr.push(
+      { geo: b, pos: hip, scale: [thR * 1.15, thR * 0.95, thR * 1.15], color: accCol, aoBot: 0.70, aoTop: 1.04, facetAO: 0.16, partId: thId, hip, knee },
+      { geo: thGeo, pos: midT, rot: [rTx, 0, rTz], color: thCol, aoBot: 0.72, aoTop: 1.05, facetAO: 0.18, partId: thId, hip, knee },
+      { geo: oct, pos: knee, scale: [shR * 0.78, shR * 0.72, shR * 0.86], color: accCol, aoBot: 0.76, aoTop: 1.10, facetAO: 0.18, partId: thId, hip, knee }
+    );
+    // Lower segment (shin / forearm) + armor greave + foot/claw
+    arr.push(
+      { geo: shGeo, pos: midS, rot: [rSx, 0, rSz], color: shCol, aoBot: 0.68, aoTop: 1.04, facetAO: 0.18, partId: shId, hip, knee },
+      { geo: b, pos: [midS[0], midS[1] + lenS * 0.08, midS[2] + shR * 0.42], rot: [rSx, 0, rSz], scale: [shR * 0.92, lenS * 0.68, shR * 0.36], color: accCol, aoBot: 0.78, aoTop: 1.10, facetAO: 0.18, partId: shId, hip, knee },
+      { geo: b, pos: [foot[0], foot[1] + 0.024, foot[2] + (claw ? 0.025 : 0.03)], scale: [shR * 1.25 * footScale[0], 0.052 * footScale[1], shR * 1.65 * footScale[2]], color: thCol, aoBot: 0.62, aoTop: 0.98, facetAO: 0.14, partId: shId, hip, knee }
+    );
+    if (claw) {
+      arr.push(
+        { geo: oct, pos: [foot[0] - shR * 0.38, foot[1] + 0.02, foot[2] + shR * 0.95], rot: [0.55, 0, 0], scale: [shR * 0.28, shR * 0.70, shR * 0.28], color: C.frostHi, aoBot: 0.80, aoTop: 1.12, partId: shId, hip, knee },
+        { geo: oct, pos: [foot[0] + shR * 0.38, foot[1] + 0.02, foot[2] + shR * 0.95], rot: [0.55, 0, 0], scale: [shR * 0.28, shR * 0.70, shR * 0.28], color: C.frostHi, aoBot: 0.80, aoTop: 1.12, partId: shId, hip, knee }
+      );
+    }
+  };
+
+  // =========================================================================
   // 1) scooter -> Hunched Coal Husk (.42 x .65 x .65)
-  const scooter = mergePrimitives([
-    { geo: b, pos: [0, 0.34, 0.04], rot: [0.44, 0, 0], scale: [0.30, 0.32, 0.24], color: 0x262B37 }, // leaned 25 deg torso
-    { geo: b, pos: [-0.14, 0.45, 0.02], scale: [0.14, 0.12, 0.22], color: C.ash }, // ash shoulders
-    { geo: b, pos: [ 0.14, 0.45, 0.02], scale: [0.14, 0.12, 0.22], color: C.ash },
-    { geo: b, pos: [0, 0.53, 0.16], scale: [0.22, 0.22, 0.22], color: 0x222733 }, // square .22 head
-    { geo: b, pos: [-0.055, 0.55, 0.27], scale: [0.06, 0.035, 0.03], color: C.frost, emit: 0.5, emitCol: C.frost }, // eye slits
-    { geo: b, pos: [ 0.055, 0.55, 0.27], scale: [0.06, 0.035, 0.03], color: C.frost, emit: 0.5, emitCol: C.frost },
-    { geo: b, pos: [-0.10, 0.13, -0.08], rot: [-0.25, 0, 0], scale: [0.10, 0.28, 0.12], color: C.ashDark }, // legs
-    { geo: b, pos: [ 0.10, 0.13, -0.08], rot: [-0.25, 0, 0], scale: [0.10, 0.28, 0.12], color: C.ashDark },
-    { geo: b, pos: [-0.18, 0.25, 0.18], rot: [0.45, 0, 0.12], scale: [0.08, 0.36, 0.09], color: 0x2C313F }, // dragging forearms
-    { geo: b, pos: [ 0.18, 0.25, 0.18], rot: [0.45, 0, -0.12], scale: [0.08, 0.36, 0.09], color: 0x2C313F }
-  ]);
+  // Lean 25-deg charcoal ribcage, stepped ash spine/pauldrons, boxy iron skull w/ frost eye slits,
+  // 2-segment crouched legs, 2-segment long knuckle-dragging forearms, asymmetric ice-crystal cluster
+  // =========================================================================
+  const huskParts = [];
+  const huskTorsoGeo = reg(makeTaperBox(0.22, 0.18, 0.32, 0.25, 0.32));
+  const huskPelvisGeo = reg(makeTaperBox(0.20, 0.17, 0.24, 0.20, 0.11));
+  const huskSkullGeo = reg(makeBevelProfile([[-0.10, -0.10], [0.10, -0.10], [0.105, 0.08], [0.06, 0.11], [-0.06, 0.11], [-0.105, 0.08]], 0.21, 0.016));
+  const huskPauldronGeo = reg(makeTaperBox(0.16, 0.24, 0.11, 0.18, 0.10));
 
+  huskParts.push(
+    // Hunched ribcage & recessed sternum (lifted charcoal value so facets pop in shadow)
+    { geo: huskPelvisGeo, pos: [0, 0.23, -0.05], color: 0x2D3341, aoBot: 0.68, aoTop: 1.00, facetAO: 0.18 },
+    { geo: huskTorsoGeo,  pos: [0, 0.38, 0.04], rot: [0.44, 0, 0], color: 0x353B4A, aoBot: 0.70, aoTop: 1.08, facetAO: 0.22 },
+    { geo: b, pos: [0, 0.36, 0.14], rot: [0.44, 0, 0], scale: [0.16, 0.20, 0.06], color: 0x181C26, aoBot: 0.60, aoTop: 0.85 },
+    // Glowing frost-blue rib seams peeking from charcoal chest
+    { geo: b, pos: [-0.075, 0.37, 0.155], rot: [0.44, 0, 0.12], scale: [0.032, 0.13, 0.025], color: C.frost, emit: 0.45, emitCol: C.frost },
+    { geo: b, pos: [ 0.075, 0.37, 0.155], rot: [0.44, 0, -0.12], scale: [0.032, 0.13, 0.025], color: C.frost, emit: 0.45, emitCol: C.frost },
+    // 3 stepped dorsal ash carapace plates along hunched spine
+    { geo: b, pos: [0, 0.48, -0.07], rot: [0.68, 0, 0], scale: [0.25, 0.065, 0.15], color: C.ash, aoBot: 0.76, aoTop: 1.12, facetAO: 0.20 },
+    { geo: b, pos: [0, 0.38, -0.12], rot: [0.56, 0, 0], scale: [0.22, 0.06, 0.14], color: C.ash, aoBot: 0.76, aoTop: 1.08, facetAO: 0.18 },
+    { geo: b, pos: [0, 0.29, -0.14], rot: [0.42, 0, 0], scale: [0.18, 0.055, 0.12], color: C.ashDark, aoBot: 0.72, aoTop: 1.04, facetAO: 0.18 },
+    // Layered ash shoulders (pauldrons)
+    { geo: huskPauldronGeo, pos: [-0.17, 0.48, 0.02], rot: [0.28, 0,  0.22], color: C.ash, aoBot: 0.78, aoTop: 1.14, facetAO: 0.20 },
+    { geo: huskPauldronGeo, pos: [ 0.17, 0.48, 0.02], rot: [0.28, 0, -0.22], color: C.ash, aoBot: 0.78, aoTop: 1.14, facetAO: 0.20 },
+    { geo: b, pos: [ 0.20, 0.53, 0.02], rot: [0.2, 0, -0.45], scale: [0.04, 0.09, 0.14], color: C.frostHi, partId: 10, hip: [0.20, 0.52, 0.02] }, // chipped armor crest
+    // Square .22 beveled coal-iron head with heavy brow, recessed face, frost eye slits, jaw
+    { geo: huskSkullGeo, pos: [0, 0.54, 0.17], rot: [0.12, 0, 0], color: 0x323847, aoBot: 0.72, aoTop: 1.10, facetAO: 0.22 },
+    { geo: b, pos: [0, 0.60, 0.26], rot: [0.08, 0, 0], scale: [0.22, 0.048, 0.075], color: C.ash, aoBot: 0.80, aoTop: 1.14 },
+    { geo: b, pos: [0, 0.52, 0.265], scale: [0.17, 0.09, 0.03], color: 0x11151E },
+    { geo: b, pos: [0, 0.44, 0.24], rot: [0.18, 0, 0], scale: [0.15, 0.055, 0.10], color: C.ash, aoBot: 0.72, aoTop: 1.02 },
+    { geo: b, pos: [-0.055, 0.545, 0.285], scale: [0.062, 0.034, 0.024], color: C.frostHi, emit: 0.55, emitCol: C.frost },
+    { geo: b, pos: [ 0.055, 0.545, 0.285], scale: [0.062, 0.034, 0.024], color: C.frostHi, emit: 0.55, emitCol: C.frost }
+  );
+  // Asymmetric frost-crystal cluster sprouting from left shoulder
+  addCrystals(huskParts, -0.19, 0.55, -0.02, 0.085, -0.18, 0.35, C.frostHi, 0.2, 10);
+  // 2-segment crouched angular legs
+  addLimb2Seg(huskParts, { hip: [-0.11, 0.23, -0.06], knee: [-0.12, 0.12, -0.14], foot: [-0.11, 0.0, -0.05], thR: 0.085, shR: 0.072, thCol: C.ashDark, shCol: 0x262B37, accCol: C.ash, thId: 1, shId: 2, claw: true });
+  addLimb2Seg(huskParts, { hip: [ 0.11, 0.23, -0.06], knee: [ 0.12, 0.12, -0.14], foot: [ 0.11, 0.0, -0.05], thR: 0.085, shR: 0.072, thCol: C.ashDark, shCol: 0x262B37, accCol: C.ash, thId: 3, shId: 4, claw: true });
+  // 2-segment long dragging forearms (swing out of phase with legs!)
+  addLimb2Seg(huskParts, { hip: [-0.19, 0.43, 0.05], knee: [-0.21, 0.26, 0.12], foot: [-0.18, 0.09, 0.27], thR: 0.072, shR: 0.068, thCol: 0x2B303E, shCol: C.ashDark, accCol: C.ash, thId: 11, shId: 12, footScale: [1.1, 1.0, 1.1], claw: true });
+  addLimb2Seg(huskParts, { hip: [ 0.19, 0.43, 0.05], knee: [ 0.21, 0.26, 0.12], foot: [ 0.18, 0.09, 0.27], thR: 0.072, shR: 0.068, thCol: 0x2B303E, shCol: C.ashDark, accCol: C.ash, thId: 13, shId: 14, footScale: [1.1, 1.0, 1.1], claw: true });
+  const scooter = mergePrimitives(huskParts, true);
+
+  // =========================================================================
   // 2) sedan -> Ice Hound (.65 x .46 x 1.0)
-  const sedan = mergePrimitives([
-    { geo: prism3, pos: [0, 0.24, -0.04], scale: [1.15, 0.72, 0.78], color: C.frost }, // triangular-prism spine
-    { geo: b, pos: [0, 0.14, -0.04], scale: [0.36, 0.12, 0.70], color: C.frostDeep }, // dark belly
-    { geo: b, pos: [0, 0.24, 0.42], rot: [0.18, 0, 0], scale: [0.24, 0.16, 0.30], color: C.frostHi }, // low wedge muzzle
-    { geo: b, pos: [0, 0.39, -0.06], scale: [0.08, 0.15, 0.64], color: C.frostHi, emit: 0.4, emitCol: C.frost }, // dorsal ice ridge
-    // Four wedge legs
-    { geo: b, pos: [-0.24, 0.13,  0.24], rot: [ 0.28, 0,  0.14], scale: [0.12, 0.28, 0.14], color: C.frostDeep },
-    { geo: b, pos: [ 0.24, 0.13,  0.24], rot: [ 0.28, 0, -0.14], scale: [0.12, 0.28, 0.14], color: C.frostDeep },
-    { geo: b, pos: [-0.24, 0.13, -0.32], rot: [-0.32, 0,  0.14], scale: [0.12, 0.28, 0.14], color: C.frostDeep },
-    { geo: b, pos: [ 0.24, 0.13, -0.32], rot: [-0.32, 0, -0.14], scale: [0.12, 0.28, 0.14], color: C.frostDeep }
-  ]);
+  // Stretched triangular-prism spine, layered flank frost armor, dark belly keel,
+  // predatory low wedge muzzle w/ jaw & ear blades, serrated glowing dorsal ice ridge, 4 jointed 2-seg legs
+  // =========================================================================
+  const houndParts = [];
+  const houndFlank = reg(makeTaperBox(0.08, 0.44, 0.05, 0.34, 0.16));
+  const houndMuzzle = reg(makeTaperBox(0.22, 0.26, 0.12, 0.18, 0.14));
+  houndParts.push(
+    // Multi-segment triangular-prism spine + dark belly keel
+    { geo: prism3, pos: [0, 0.25,  0.08], scale: [1.22, 0.78, 0.46], color: C.frost, aoBot: 0.68, aoTop: 1.08, facetAO: 0.20 },
+    { geo: prism3, pos: [0, 0.23, -0.24], scale: [0.96, 0.66, 0.40], color: C.frost, aoBot: 0.68, aoTop: 1.05, facetAO: 0.20 },
+    { geo: b, pos: [0, 0.145, -0.05], scale: [0.34, 0.10, 0.72], color: C.frostDeep, aoBot: 0.56, aoTop: 0.88, facetAO: 0.16 },
+    // Layered frost flank armor plates
+    { geo: houndFlank, pos: [-0.21, 0.25,  0.04], rot: [0, 0.12,  0.28], color: C.frostHi, aoBot: 0.76, aoTop: 1.12, facetAO: 0.20 },
+    { geo: houndFlank, pos: [ 0.21, 0.25,  0.04], rot: [0, -0.12, -0.28], color: C.frostHi, aoBot: 0.76, aoTop: 1.12, facetAO: 0.20 },
+    // Low predatory wedge head, snout, jaw, ear blades, frost eye slits
+    { geo: b, pos: [0, 0.265, 0.32], rot: [0.10, 0, 0], scale: [0.26, 0.17, 0.22], color: C.frost, aoBot: 0.72, aoTop: 1.08, facetAO: 0.18 },
+    { geo: houndMuzzle, pos: [0, 0.23, 0.49], rot: [1.48, 0, 0], color: C.frostHi, aoBot: 0.78, aoTop: 1.12, facetAO: 0.18 },
+    { geo: b, pos: [0, 0.165, 0.45], rot: [0.24, 0, 0], scale: [0.16, 0.055, 0.22], color: C.frostDeep, aoBot: 0.60, aoTop: 0.90 },
+    { geo: b, pos: [-0.095, 0.28, 0.41], rot: [0.12, 0.28, 0], scale: [0.055, 0.028, 0.05], color: C.frostHi, emit: 0.50, emitCol: C.frost },
+    { geo: b, pos: [ 0.095, 0.28, 0.41], rot: [0.12, -0.28, 0], scale: [0.055, 0.028, 0.05], color: C.frostHi, emit: 0.50, emitCol: C.frost },
+    { geo: oct, pos: [-0.11, 0.34, 0.24], rot: [-0.65, 0,  0.22], scale: [0.04, 0.13, 0.05], color: C.frostHi, aoBot: 0.78, aoTop: 1.14 },
+    { geo: oct, pos: [ 0.11, 0.34, 0.24], rot: [-0.65, 0, -0.22], scale: [0.04, 0.13, 0.05], color: C.frostHi, aoBot: 0.78, aoTop: 1.14 },
+    // Angular crystalline tail
+    { geo: oct, pos: [0, 0.24, -0.52], rot: [-1.15, 0, 0], scale: [0.06, 0.20, 0.06], color: C.frostDeep, aoBot: 0.68, aoTop: 1.04 }
+  );
+  // Serrated .15-high glowing dorsal ice ridge (5 staggered crystal fins + glowing spine seam)
+  houndParts.push({ geo: b, pos: [0, 0.355, -0.05], scale: [0.055, 0.045, 0.64], color: C.frostHi, emit: 0.42, emitCol: C.frost });
+  const ridgeZ = [0.22, 0.08, -0.06, -0.20, -0.33];
+  const ridgeH = [0.13, 0.16, 0.15, 0.13, 0.10];
+  for (let i = 0; i < 5; i++) {
+    houndParts.push({
+      geo: oct, pos: [0, 0.37 + ridgeH[i] * 0.35, ridgeZ[i]], rot: [-0.32, 0, 0],
+      scale: [0.045, ridgeH[i] * 0.78, 0.075], color: C.frostHi, emit: 0.40, emitCol: C.frost, aoBot: 0.78, aoTop: 1.14
+    });
+  }
+  // Asymmetric shoulder crystal clusters
+  addCrystals(houndParts,  0.22, 0.30,  0.14, 0.075, -0.2, -0.5, C.frostHi, 0.25, 10);
+  addCrystals(houndParts, -0.20, 0.28, -0.26, 0.068, -0.3,  0.45, C.frost, 0.15, 10);
+  // Four 2-segment wedge legs (diagonal bounding trot!)
+  addLimb2Seg(houndParts, { hip: [-0.23, 0.24,  0.22], knee: [-0.26, 0.13,  0.28], foot: [-0.24, 0.0,  0.24], thR: 0.085, shR: 0.062, thCol: C.frost, shCol: C.frostDeep, accCol: C.frostHi, thId: 1, shId: 2, claw: true });
+  addLimb2Seg(houndParts, { hip: [ 0.23, 0.24,  0.22], knee: [ 0.26, 0.13,  0.28], foot: [ 0.24, 0.0,  0.24], thR: 0.085, shR: 0.062, thCol: C.frost, shCol: C.frostDeep, accCol: C.frostHi, thId: 3, shId: 4, claw: true });
+  addLimb2Seg(houndParts, { hip: [-0.23, 0.23, -0.30], knee: [-0.26, 0.13, -0.38], foot: [-0.24, 0.0, -0.31], thR: 0.090, shR: 0.062, thCol: C.frost, shCol: C.frostDeep, accCol: C.frostHi, thId: 5, shId: 6, claw: true });
+  addLimb2Seg(houndParts, { hip: [ 0.23, 0.23, -0.30], knee: [ 0.26, 0.13, -0.38], foot: [ 0.24, 0.0, -0.31], thR: 0.090, shR: 0.062, thCol: C.frost, shCol: C.frostDeep, accCol: C.frostHi, thId: 7, shId: 8, claw: true });
+  const sedan = mergePrimitives(houndParts, true);
 
+  // =========================================================================
   // 3) truck -> Glacier Porter (.78 x 1.0 x 1.2)
-  const truck = mergePrimitives([
-    { geo: b, pos: [0, 0.56, 0.24], scale: [0.72, 0.55, 0.35], color: C.frostHi }, // broad slab chest
-    { geo: b, pos: [-0.22, 0.21, 0.20], scale: [0.22, 0.42, 0.28], color: C.frostDeep }, // pillar legs
-    { geo: b, pos: [ 0.22, 0.21, 0.20], scale: [0.22, 0.42, 0.28], color: C.frostDeep },
-    { geo: b, pos: [0, 0.76, 0.36], scale: [0.24, 0.20, 0.22], color: C.ashDark }, // sunk head between shoulders
-    // Backpack glacier: 3 staggered angular boxes
-    { geo: b, pos: [0, 0.62, -0.18], rot: [-0.12, 0, 0], scale: [0.76, 0.58, 0.52], color: C.frost },
-    { geo: b, pos: [-0.14, 0.84, -0.34], rot: [-0.20, 0.14, 0.10], scale: [0.44, 0.42, 0.44], color: C.frostHi },
-    { geo: b, pos: [ 0.18, 0.78, -0.42], rot: [-0.18, -0.16, -0.08], scale: [0.38, 0.46, 0.42], color: C.frost },
-    // Two .08-wide frost seams at emission 0.35
-    { geo: b, pos: [-0.37, 0.62, -0.12], scale: [0.08, 0.48, 0.10], color: C.frostHi, emit: 0.35, emitCol: C.frost },
-    { geo: b, pos: [ 0.37, 0.62, -0.12], scale: [0.08, 0.48, 0.10], color: C.frostHi, emit: 0.35, emitCol: C.frost }
-  ]);
+  // Broad beveled slab chest, iron harness straps, sunk armored head, towering 3-monolith
+  // glacier backpack with ice-crystal clusters & glowing .08 seams, heavy 2-seg pillar legs & porter arms
+  // =========================================================================
+  const porterParts = [];
+  const pChest = reg(makeBevelProfile([[-0.35, -0.26], [0.35, -0.26], [0.37, 0.14], [0.28, 0.28], [-0.28, 0.28], [-0.37, 0.14]], 0.34, 0.025));
+  const pGlac1 = reg(makeTaperBox(0.76, 0.52, 0.64, 0.44, 0.58));
+  const pGlac2 = reg(makeTaperBox(0.46, 0.44, 0.30, 0.32, 0.46));
+  const pGlac3 = reg(makeTaperBox(0.40, 0.42, 0.26, 0.28, 0.50));
+  porterParts.push(
+    // Broad beveled frost-slab chest + iron harness straps + pelvis
+    { geo: pChest, pos: [0, 0.59, 0.24], color: C.frostHi, aoBot: 0.72, aoTop: 1.08, facetAO: 0.20 },
+    { geo: b, pos: [0, 0.36, 0.18], scale: [0.58, 0.18, 0.34], color: C.frostDeep, aoBot: 0.60, aoTop: 0.92, facetAO: 0.16 },
+    { geo: b, pos: [-0.22, 0.62, 0.415], scale: [0.08, 0.50, 0.04], color: C.iron, aoBot: 0.70, aoTop: 1.02 },
+    { geo: b, pos: [ 0.22, 0.62, 0.415], scale: [0.08, 0.50, 0.04], color: C.iron, aoBot: 0.70, aoTop: 1.02 },
+    { geo: b, pos: [0, 0.56, 0.42], scale: [0.68, 0.08, 0.045], color: C.iron, aoBot: 0.70, aoTop: 1.02 },
+    // Heavy shoulder yoke buttresses
+    { geo: reg(makeTaperBox(0.24, 0.34, 0.18, 0.28, 0.20)), pos: [-0.30, 0.86, 0.20], rot: [0, 0,  0.14], color: C.frost, aoBot: 0.74, aoTop: 1.10, facetAO: 0.20 },
+    { geo: reg(makeTaperBox(0.24, 0.34, 0.18, 0.28, 0.20)), pos: [ 0.30, 0.86, 0.20], rot: [0, 0, -0.14], color: C.frost, aoBot: 0.74, aoTop: 1.10, facetAO: 0.20 },
+    // Sunk head between shoulders + iron cowl + frost optic slit
+    { geo: b, pos: [0, 0.78, 0.35], scale: [0.24, 0.20, 0.22], color: C.ashDark, aoBot: 0.68, aoTop: 1.04, facetAO: 0.18 },
+    { geo: b, pos: [0, 0.86, 0.38], scale: [0.27, 0.06, 0.24], color: C.iron, aoBot: 0.72, aoTop: 1.06 },
+    { geo: b, pos: [0, 0.78, 0.465], scale: [0.16, 0.042, 0.025], color: C.frostHi, emit: 0.45, emitCol: C.frost },
+    // Backpack glacier: 3 staggered tapered monoliths + iron strapping
+    { geo: pGlac1, pos: [0, 0.62, -0.18], rot: [-0.12, 0, 0], color: C.frost, aoBot: 0.68, aoTop: 1.08, facetAO: 0.20 },
+    { geo: pGlac2, pos: [-0.15, 0.88, -0.32], rot: [-0.20, 0.16, 0.10], color: C.frostHi, aoBot: 0.76, aoTop: 1.14, facetAO: 0.22 },
+    { geo: pGlac3, pos: [ 0.18, 0.82, -0.40], rot: [-0.18, -0.18, -0.08], color: C.frost, aoBot: 0.72, aoTop: 1.12, facetAO: 0.22 },
+    { geo: b, pos: [0, 0.56, -0.18], rot: [-0.12, 0, 0], scale: [0.80, 0.08, 0.55], color: C.iron, aoBot: 0.68, aoTop: 1.00 },
+    // Two .08-wide glowing frost fracture seams at emission 0.35 + inner crack accent
+    { geo: b, pos: [-0.38, 0.64, -0.12], rot: [-0.10, 0, 0], scale: [0.08, 0.50, 0.10], color: C.frostHi, emit: 0.35, emitCol: C.frost },
+    { geo: b, pos: [ 0.38, 0.64, -0.12], rot: [-0.10, 0, 0], scale: [0.08, 0.50, 0.10], color: C.frostHi, emit: 0.35, emitCol: C.frost },
+    { geo: b, pos: [0.0, 0.76, -0.45], rot: [-0.18, 0, 0.12], scale: [0.075, 0.42, 0.08], color: C.frostHi, emit: 0.35, emitCol: C.frost }
+  );
+  // Asymmetric crystal clusters erupting from backpack glacier peaks
+  addCrystals(porterParts, -0.18, 1.10, -0.34, 0.11, -0.22,  0.22, C.frostHi, 0.30, 10);
+  addCrystals(porterParts,  0.22, 1.04, -0.42, 0.10, -0.18, -0.28, C.frost, 0.20, 10);
+  // Two heavy 2-segment pillar legs (wide stomping stance)
+  addLimb2Seg(porterParts, { hip: [-0.23, 0.38, 0.14], knee: [-0.24, 0.20, 0.22], foot: [-0.23, 0.0, 0.18], thR: 0.17, shR: 0.16, thCol: C.frostDeep, shCol: C.iron, accCol: C.frost, thId: 1, shId: 2, footScale: [1.3, 1.4, 1.3] });
+  addLimb2Seg(porterParts, { hip: [ 0.23, 0.38, 0.14], knee: [ 0.24, 0.20, 0.22], foot: [ 0.23, 0.0, 0.18], thR: 0.17, shR: 0.16, thCol: C.frostDeep, shCol: C.iron, accCol: C.frost, thId: 3, shId: 4, footScale: [1.3, 1.4, 1.3] });
+  // Two thick 2-segment porter arms
+  addLimb2Seg(porterParts, { hip: [-0.39, 0.72, 0.20], knee: [-0.43, 0.50, 0.24], foot: [-0.39, 0.32, 0.34], thR: 0.11, shR: 0.105, thCol: C.frost, shCol: C.frostDeep, accCol: C.iron, thId: 11, shId: 12, footScale: [1.1, 1.4, 1.1] });
+  addLimb2Seg(porterParts, { hip: [ 0.39, 0.72, 0.20], knee: [ 0.43, 0.50, 0.24], foot: [ 0.39, 0.32, 0.34], thR: 0.11, shR: 0.105, thCol: C.frost, shCol: C.frostDeep, accCol: C.iron, thId: 13, shId: 14, footScale: [1.1, 1.4, 1.1] });
+  const truck = mergePrimitives(porterParts, true);
 
+  // =========================================================================
   // 4) glitch -> Ash Wraith (.48 x .95 x .65)
-  const glitch = mergePrimitives([
-    { geo: cone6, pos: [0, 0.50, 0], scale: [0.24, 0.58, 0.24], color: C.ash }, // narrow tapered open robe
-    // Three jagged triangular hem pieces
-    { geo: b, pos: [0, 0.20, 0.20], rot: [0.32, 0, 0.78], scale: [0.16, 0.22, 0.07], color: C.frostDeep },
-    { geo: b, pos: [-0.18, 0.20, -0.14], rot: [-0.25, 2.1, 0.78], scale: [0.16, 0.22, 0.07], color: C.frostDeep },
-    { geo: b, pos: [ 0.18, 0.20, -0.14], rot: [-0.25, -2.1, 0.78], scale: [0.16, 0.22, 0.07], color: C.frostDeep },
-    // Recessed diamond head
-    { geo: oct, pos: [0, 0.84, 0.04], scale: [0.13, 0.17, 0.13], color: C.frostHi, emit: 0.35, emitCol: C.frost },
-    // Separated floating shoulder shards
-    { geo: b, pos: [-0.24, 0.68, 0], rot: [0.2, 0.3, 0.45], scale: [0.10, 0.26, 0.12], color: C.frost },
-    { geo: b, pos: [ 0.24, 0.68, 0], rot: [0.2, -0.3, -0.45], scale: [0.10, 0.26, 0.12], color: C.frost }
-  ]);
+  // Thick-walled open tapered robe w/ dark inner void, layered funerary stoles,
+  // 3+3 floating jagged hem shards, recessed glowing diamond head in split chevron halo,
+  // separated hovering shoulder pauldrons & slender 2-segment spectral arms
+  // =========================================================================
+  const wraithParts = [];
+  const robeLathe = reg(makeLatheShell([
+    [0.24, 0.0], [0.27, 0.02], [0.21, 0.28], [0.15, 0.54], [0.18, 0.62], [0.12, 0.62], [0.12, 0.52], [0.20, 0.04]
+  ], 6));
+  const hemShard = reg(makeTaperBox(0.02, 0.03, 0.16, 0.06, 0.24));
+  wraithParts.push(
+    // Open tapered 6-sided ash robe + funerary stoles + high pointed collar
+    { geo: robeLathe, pos: [0, 0.22, 0], color: C.ash, aoBot: 0.62, aoTop: 1.06, facetAO: 0.20 },
+    { geo: b, pos: [0, 0.50,  0.16], rot: [-0.14, 0, 0], scale: [0.11, 0.48, 0.04], color: C.frostDeep, aoBot: 0.64, aoTop: 1.02, facetAO: 0.16 },
+    { geo: b, pos: [0, 0.50, -0.16], rot: [ 0.14, 0, 0], scale: [0.11, 0.48, 0.04], color: C.frostDeep, aoBot: 0.64, aoTop: 1.02, facetAO: 0.16 },
+    // Glowing frost vertical inner-robe seams
+    { geo: b, pos: [0, 0.52,  0.182], rot: [-0.14, 0, 0], scale: [0.028, 0.36, 0.02], color: C.frostHi, emit: 0.38, emitCol: C.frost },
+    { geo: b, pos: [0, 0.52, -0.182], rot: [ 0.14, 0, 0], scale: [0.028, 0.36, 0.02], color: C.frostHi, emit: 0.38, emitCol: C.frost },
+    // High split funerary hood/halo chevrons framing recessed diamond head
+    { geo: reg(makeTaperBox(0.18, 0.06, 0.08, 0.04, 0.24)), pos: [0, 0.86, -0.12], rot: [0.18, 0, 0], color: C.ashDark, aoBot: 0.68, aoTop: 1.06 },
+    { geo: b, pos: [-0.13, 0.84, 0.02], rot: [0, 0.35, -0.25], scale: [0.045, 0.22, 0.12], color: C.ash, aoBot: 0.72, aoTop: 1.08 },
+    { geo: b, pos: [ 0.13, 0.84, 0.02], rot: [0, -0.35, 0.25], scale: [0.045, 0.22, 0.12], color: C.ash, aoBot: 0.72, aoTop: 1.08 },
+    // Recessed glowing diamond head + inner dark crown shadow
+    { geo: oct, pos: [0, 0.85, 0.04], scale: [0.125, 0.175, 0.125], color: C.frostHi, emit: 0.40, emitCol: C.frost, aoBot: 0.82, aoTop: 1.16 },
+    // Three primary + three secondary jagged triangular hem pieces (partId = 9 gentle spectral float)
+    { geo: hemShard, pos: [ 0.00, 0.17,  0.22], rot: [ 0.22,  0.00, 0], color: C.frostDeep, aoBot: 0.58, aoTop: 1.02, partId: 9, hip: [0, 0.24, 0.22] },
+    { geo: hemShard, pos: [-0.20, 0.17, -0.14], rot: [-0.18,  2.10, 0], color: C.frostDeep, aoBot: 0.58, aoTop: 1.02, partId: 9, hip: [-0.20, 0.24, -0.14] },
+    { geo: hemShard, pos: [ 0.20, 0.17, -0.14], rot: [-0.18, -2.10, 0], color: C.frostDeep, aoBot: 0.58, aoTop: 1.02, partId: 9, hip: [ 0.20, 0.24, -0.14] },
+    { geo: hemShard, pos: [-0.21, 0.20,  0.10], rot: [ 0.12, -1.05, 0], scale: [0.7, 0.75, 0.8], color: C.frost, aoBot: 0.65, aoTop: 1.05, partId: 9, hip: [-0.21, 0.25, 0.10] },
+    { geo: hemShard, pos: [ 0.21, 0.20,  0.10], rot: [ 0.12,  1.05, 0], scale: [0.7, 0.75, 0.8], color: C.frost, aoBot: 0.65, aoTop: 1.05, partId: 9, hip: [ 0.21, 0.25, 0.10] },
+    { geo: hemShard, pos: [ 0.00, 0.20, -0.23], rot: [-0.20,  3.14, 0], scale: [0.7, 0.75, 0.8], color: C.frost, aoBot: 0.65, aoTop: 1.05, partId: 9, hip: [ 0.00, 0.25, -0.23] },
+    // Separated floating layered shoulder shards (partId = 9 hover)
+    { geo: reg(makeTaperBox(0.11, 0.14, 0.04, 0.06, 0.26)), pos: [-0.26, 0.70, 0.0], rot: [0.18, 0.28,  0.42], color: C.frost, aoBot: 0.74, aoTop: 1.12, facetAO: 0.20, partId: 9, hip: [-0.26, 0.70, 0] },
+    { geo: reg(makeTaperBox(0.11, 0.14, 0.04, 0.06, 0.26)), pos: [ 0.26, 0.70, 0.0], rot: [0.18, -0.28, -0.42], color: C.frost, aoBot: 0.74, aoTop: 1.12, facetAO: 0.20, partId: 9, hip: [ 0.26, 0.70, 0] },
+    { geo: b, pos: [-0.23, 0.64, 0.06], rot: [0.22, 0.35,  0.30], scale: [0.06, 0.16, 0.05], color: C.ashDark, partId: 9, hip: [-0.26, 0.70, 0] },
+    { geo: b, pos: [ 0.23, 0.64, 0.06], rot: [0.22, -0.35, -0.30], scale: [0.06, 0.16, 0.05], color: C.ashDark, partId: 9, hip: [ 0.26, 0.70, 0] }
+  );
+  // Asymmetric hovering frost crystal splinters
+  addCrystals(wraithParts, -0.28, 0.82, -0.06, 0.075, 0.15,  0.38, C.frostHi, 0.30, 10);
+  addCrystals(wraithParts,  0.27, 0.78,  0.05, 0.065, -0.20, -0.42, C.frost, 0.20, 10);
+  // Slender 2-segment draped spectral arms emerging from robe
+  addLimb2Seg(wraithParts, { hip: [-0.18, 0.62, 0.02], knee: [-0.22, 0.45, 0.08], foot: [-0.18, 0.30, 0.22], thR: 0.052, shR: 0.042, thCol: C.ashDark, shCol: C.frostDeep, accCol: C.frost, thId: 11, shId: 12, claw: true });
+  addLimb2Seg(wraithParts, { hip: [ 0.18, 0.62, 0.02], knee: [ 0.22, 0.45, 0.08], foot: [ 0.18, 0.30, 0.22], thR: 0.052, shR: 0.042, thCol: C.ashDark, shCol: C.frostDeep, accCol: C.frost, thId: 13, shId: 14, claw: true });
+  const glitch = mergePrimitives(wraithParts, true);
 
+  // =========================================================================
   // 5) boss -> The Winter Bell (1.25 x 1.8 x 1.7; ONLY boss owns violet #AE83DB)
-  const boss = mergePrimitives([
-    // Upper inverted 12-sided bell shell (r=0.62)
-    { geo: cyl12, pos: [0, 1.32, 0], scale: [1.0, 1.0, 1.0], color: C.frostDeep, partId: 0 },
-    { geo: b, pos: [0, 1.76, 0], scale: [0.76, 0.20, 0.76], color: C.ash, partId: 0 }, // bell crown cap
-    // Four articulated flared skirt plates (r=0.76, hinge outward 8 deg in vertex shader)
-    { geo: b, pos: [0, 0.74,  0.64], rot: [-0.14, 0, 0], scale: [0.96, 0.62, 0.18], color: C.frost, partId: 1 },
-    { geo: b, pos: [0, 0.74, -0.64], rot: [ 0.14, 0, 0], scale: [0.96, 0.62, 0.18], color: C.frost, partId: 2 },
-    { geo: b, pos: [ 0.64, 0.74, 0], rot: [0, 0,  0.14], scale: [0.18, 0.62, 0.96], color: C.frostHi, partId: 3 },
-    { geo: b, pos: [-0.64, 0.74, 0], rot: [0, 0, -0.14], scale: [0.18, 0.62, 0.96], color: C.frostHi, partId: 4 },
-    // Four .22-thick block legs
-    { geo: b, pos: [-0.46, 0.26,  0.54], scale: [0.22, 0.54, 0.24], color: C.iron, partId: 0 },
-    { geo: b, pos: [ 0.46, 0.26,  0.54], scale: [0.22, 0.54, 0.24], color: C.iron, partId: 0 },
-    { geo: b, pos: [-0.46, 0.26, -0.54], scale: [0.22, 0.54, 0.24], color: C.iron, partId: 0 },
-    { geo: b, pos: [ 0.46, 0.26, -0.54], scale: [0.22, 0.54, 0.24], color: C.iron, partId: 0 },
-    // Broad hanging iron clapper
-    { geo: b, pos: [0, 0.46, 0], scale: [0.28, 0.50, 0.28], color: C.iron, partId: 5 },
-    // Suspended violet octahedron r=0.25 + fracture seams (emission 0.8 idle / 2.0 opening)
-    { geo: oct, pos: [0, 0.95, 0], scale: [0.25, 0.30, 0.25], color: C.violet, emit: 0.8, emitCol: C.violet, partId: 6 },
-    { geo: b, pos: [ 0.46, 1.24,  0.46], scale: [0.07, 0.66, 0.07], color: C.violet, emit: 0.8, emitCol: C.violet, partId: 6 },
-    { geo: b, pos: [-0.46, 1.24,  0.46], scale: [0.07, 0.66, 0.07], color: C.violet, emit: 0.8, emitCol: C.violet, partId: 6 },
-    { geo: b, pos: [ 0.46, 1.24, -0.46], scale: [0.07, 0.66, 0.07], color: C.violet, emit: 0.8, emitCol: C.violet, partId: 6 },
-    { geo: b, pos: [-0.46, 1.24, -0.46], scale: [0.07, 0.66, 0.07], color: C.violet, emit: 0.8, emitCol: C.violet, partId: 6 }
-  ]);
+  // Monumental flared thick-walled 12-sided cathedral bell shell + vertical ribs + crown yoke,
+  // 4 beveled breathing skirt plates, unmistakable swinging pendulum clapper,
+  // suspended violet octahedron + glowing violet fracture seams, 4 heavy 2-segment walker legs
+  // =========================================================================
+  const bossParts = [];
+  // Thick-walled dramatically flared 12-sided cathedral bell shell (narrow upper waist -> sweeping wide sound-bow rim!)
+  const bellShell = reg(makeLatheShell([
+    [0.61, 0.90], [0.73, 0.90], [0.66, 1.06], [0.54, 1.28], [0.44, 1.52], [0.46, 1.66],
+    [0.39, 1.73], [0.33, 1.66], [0.39, 1.48], [0.48, 1.22], [0.61, 0.90]
+  ], 12));
+  bossParts.push(
+    { geo: bellShell, pos: [0, 0, 0], color: C.frostDeep, aoBot: 0.68, aoTop: 1.10, facetAO: 0.22, partId: 0 },
+    // Ornate stepped bell crown, suspension cannon-arches & heavy iron yoke beam
+    { geo: reg(makeTaperBox(0.80, 0.80, 0.64, 0.64, 0.15)), pos: [0, 1.76, 0], color: C.ash, aoBot: 0.78, aoTop: 1.14, facetAO: 0.20, partId: 0 },
+    { geo: b, pos: [0, 1.88, 0], scale: [1.04, 0.12, 0.24], color: C.iron, aoBot: 0.72, aoTop: 1.08, facetAO: 0.18, partId: 0 }, // cross-yoke beam
+    { geo: b, pos: [-0.25, 1.83, 0], rot: [0, 0,  0.32], scale: [0.11, 0.19, 0.32], color: C.ashDark, partId: 0 },
+    { geo: b, pos: [ 0.25, 1.83, 0], rot: [0, 0, -0.32], scale: [0.11, 0.19, 0.32], color: C.ashDark, partId: 0 }
+  );
+  // 6 vertical cast-iron buttress ribs wrapping the flared 12-sided bell shell
+  const bellRibGeo = reg(makeTaperBox(0.08, 0.10, 0.055, 0.075, 0.76));
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 + Math.PI / 6;
+    bossParts.push({
+      geo: bellRibGeo, pos: [Math.cos(a) * 0.56, 1.28, Math.sin(a) * 0.56],
+      rot: [0, -a + Math.PI / 2, -0.26], color: C.iron, aoBot: 0.70, aoTop: 1.08, facetAO: 0.18, partId: 0
+    });
+  }
+  // Asymmetric frost crystal encrustations on upper bell shoulder
+  addCrystals(bossParts,  0.40, 1.72,  0.24, 0.14,  0.18, -0.32, C.frostHi, 0.0, 10);
+  addCrystals(bossParts, -0.42, 1.68, -0.22, 0.13, -0.20,  0.34, C.frost,   0.0, 10);
 
-  b.dispose(); oct.dispose(); cone6.dispose(); cyl12.dispose(); prism3.dispose();
+  // Four articulated beveled breathing skirt plates seated on flared sound-bow (arch-gapped for clear clapper & violet core!)
+  const skirtPlateGeo = reg(makeBevelProfile([
+    [-0.29, -0.21], [0.29, -0.21], [0.24, 0.21], [-0.24, 0.21]
+  ], 0.14, 0.020));
+  const skirtConfigs = [
+    { pid: 1, pos: [0, 0.87,  0.69], rot: [-0.22, 0, 0], col: C.frost, ribOff: [0, 0.88,  0.77], toothAxis: 'x' },
+    { pid: 2, pos: [0, 0.87, -0.69], rot: [ 0.22, 0, 0], col: C.frost, ribOff: [0, 0.88, -0.77], toothAxis: 'x' },
+    { pid: 3, pos: [ 0.69, 0.87, 0], rot: [0,  Math.PI / 2,  0.22], col: C.frostHi, ribOff: [ 0.77, 0.88, 0], toothAxis: 'z' },
+    { pid: 4, pos: [-0.69, 0.87, 0], rot: [0, -Math.PI / 2, -0.22], col: C.frostHi, ribOff: [-0.77, 0.88, 0], toothAxis: 'z' }
+  ];
+  for (const sk of skirtConfigs) {
+    bossParts.push(
+      { geo: skirtPlateGeo, pos: sk.pos, rot: sk.rot, color: sk.col, aoBot: 0.70, aoTop: 1.12, facetAO: 0.22, partId: sk.pid },
+      { geo: b, pos: sk.ribOff, rot: sk.rot, scale: [0.10, 0.38, 0.055], color: C.iron, aoBot: 0.70, aoTop: 1.06, partId: sk.pid }
+    );
+    // Two frost-iron apron teeth hanging at skirt lower edge
+    for (const ts of [-0.17, 0.17]) {
+      const tx = sk.toothAxis === 'x' ? ts : sk.pos[0] * 1.08;
+      const tz = sk.toothAxis === 'z' ? ts : sk.pos[2] * 1.08;
+      bossParts.push({ geo: oct, pos: [tx, 0.63, tz], scale: [0.055, 0.09, 0.055], color: C.frostHi, aoBot: 0.74, aoTop: 1.14, partId: sk.pid });
+    }
+  }
+
+  // Broad hanging iron clapper (partId = 5, hangs visibly BELOW the flared bell rim & swings wide between the 4 legs!)
+  const clapperHip = [0, 1.46, 0];
+  const clapperHead = reg(makeLatheShell([
+    [0.01, -0.20], [0.12, -0.16], [0.25, -0.04], [0.23, 0.10], [0.12, 0.21], [0.01, 0.23]
+  ], 8));
+  bossParts.push(
+    { geo: b, pos: [0, 0.88, 0], scale: [0.10, 1.14, 0.10], color: C.iron, aoBot: 0.70, aoTop: 1.04, partId: 5, hip: clapperHip }, // suspension shaft
+    { geo: clapperHead, pos: [0, 0.30, 0], color: C.ash, aoBot: 0.70, aoTop: 1.16, facetAO: 0.24, partId: 5, hip: clapperHip }, // visible monumental striker weight
+    { geo: b, pos: [0, 0.30, 0], scale: [0.54, 0.075, 0.54], color: C.frostHi, aoBot: 0.84, aoTop: 1.18, partId: 5, hip: clapperHip } // frosted strike collar
+  );
+
+  // Suspended violet octahedron core r=0.26 + snug glowing violet fracture seams (partId = 6; emission 0.8 idle -> 2.0 opening!)
+  bossParts.push(
+    { geo: oct, pos: [0, 0.92, 0], scale: [0.27, 0.35, 0.27], color: C.violet, emit: 0.85, emitCol: C.violet, partId: 6 }
+  );
+  for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+    // Snug glowing violet fracture seams following the flared bell shell curvature
+    bossParts.push(
+      { geo: b, pos: [sx * 0.40, 1.28, sz * 0.40], rot: [sz * -0.26, Math.atan2(sx, sz), 0], scale: [0.052, 0.74, 0.055], color: C.violet, emit: 0.82, emitCol: C.violet, partId: 6 },
+      { geo: b, pos: [sx * 0.48, 0.93, sz * 0.48], rot: [0, Math.atan2(sx, sz), 0], scale: [0.20, 0.055, 0.06], color: C.violet, emit: 0.80, emitCol: C.violet, partId: 6 },
+      { geo: oct, pos: [sx * 0.32, 0.86, sz * 0.32], scale: [0.065, 0.12, 0.065], color: C.violet, emit: 0.85, emitCol: C.violet, partId: 6 }
+    );
+  }
+
+  // Four heavy 2-segment gothic-foundry walker legs (partId 11/12 FL, 13/14 FR, 15/16 RL, 17/18 RR)
+  addLimb2Seg(bossParts, { hip: [-0.46, 0.66,  0.50], knee: [-0.52, 0.34,  0.60], foot: [-0.48, 0.0,  0.56], thR: 0.19, shR: 0.175, thCol: C.iron, shCol: C.ashDark, accCol: C.ash, thId: 11, shId: 12, footScale: [1.35, 1.5, 1.35], claw: true });
+  addLimb2Seg(bossParts, { hip: [ 0.46, 0.66,  0.50], knee: [ 0.52, 0.34,  0.60], foot: [ 0.48, 0.0,  0.56], thR: 0.19, shR: 0.175, thCol: C.iron, shCol: C.ashDark, accCol: C.ash, thId: 13, shId: 14, footScale: [1.35, 1.5, 1.35], claw: true });
+  addLimb2Seg(bossParts, { hip: [-0.46, 0.66, -0.50], knee: [-0.52, 0.34, -0.60], foot: [-0.48, 0.0, -0.56], thR: 0.19, shR: 0.175, thCol: C.iron, shCol: C.ashDark, accCol: C.ash, thId: 15, shId: 16, footScale: [1.35, 1.5, 1.35], claw: true });
+  addLimb2Seg(bossParts, { hip: [ 0.46, 0.66, -0.50], knee: [ 0.52, 0.34, -0.60], foot: [ 0.48, 0.0, -0.56], thR: 0.19, shR: 0.175, thCol: C.iron, shCol: C.ashDark, accCol: C.ash, thId: 17, shId: 18, footScale: [1.35, 1.5, 1.35], claw: true });
+  const boss = mergePrimitives(bossParts, true);
+
+  for (const tg of temps) tg.dispose();
   return { scooter, sedan, truck, glitch, boss };
 }
 
@@ -2461,25 +3266,37 @@ for (const type of Object.keys(ENEMY_CAPS)) {
   const geo = enemyGeos[type];
   const hitArr = new Float32Array(cap);
   const phaseArr = new Float32Array(cap);
+  const animArr = new Float32Array(cap * 2); // x = gait, y = seed
   geo.setAttribute('aInstHit', new THREE.InstancedBufferAttribute(hitArr, 1));
   geo.setAttribute('aInstPhase', new THREE.InstancedBufferAttribute(phaseArr, 1));
+  geo.setAttribute('aInstAnim', new THREE.InstancedBufferAttribute(animArr, 2));
   const im = new THREE.InstancedMesh(geo, type === 'boss' ? enemyBossMat : enemyStandardMat, cap);
   im.castShadow = true;
   im.receiveShadow = true;
   im.count = 0;
   im.frustumCulled = false;
   world.add(im);
-  enemyInst[type] = { mesh: im, hitArr, phaseArr, cap };
+  enemyInst[type] = { mesh: im, hitArr, phaseArr, animArr, cap };
 }
 
-// Ash Wraith pale ground marks (radius 0.30, stays readable through phase states!)
-const wraithMarkGeo = new THREE.RingGeometry(0.18, 0.30, 8);
+// Ash Wraith pale ground marks (radius 0.30, soft annular ring, stays readable through phase states!)
+const wraithMarkGeo = new THREE.PlaneGeometry(0.68, 0.68);
 wraithMarkGeo.rotateX(-Math.PI / 2);
-const wraithMarkInst = new THREE.InstancedMesh(
-  wraithMarkGeo,
-  new THREE.MeshBasicMaterial({ color: C.frostHi, transparent: true, opacity: 0.55, depthWrite: false }),
-  64
-);
+const wraithMarkMat = new THREE.ShaderMaterial({
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    varying vec2 vUv;
+    void main() {
+      float r = length(vUv * 2.0 - 1.0);
+      float outer = 1.0 - smoothstep(0.78, 0.94, r);
+      float inner = smoothstep(0.46, 0.62, r);
+      float a = outer * inner * 0.55;
+      gl_FragColor = vec4(0.485, 0.658, 0.723, a);
+    }
+  `,
+  transparent: true, depthWrite: false, blending: THREE.NormalBlending, toneMapped: false
+});
+const wraithMarkInst = new THREE.InstancedMesh(wraithMarkGeo, wraithMarkMat, 64);
 wraithMarkInst.count = 0;
 wraithMarkInst.frustumCulled = false;
 fxGroup.add(wraithMarkInst);
@@ -2511,16 +3328,18 @@ const BAR_HEIGHTS = { scooter: 1.05, sedan: 0.90, truck: 1.48, glitch: 1.38, bos
 const bossDeathProxy = (() => {
   const grp = new THREE.Group();
   grp.visible = false;
-  const shellMat = new THREE.MeshStandardMaterial({ color: C.frostDeep, roughness: 0.8, metalness: 0.15, flatShading: true });
+  const shellMat = new THREE.MeshStandardMaterial({ color: C.frostDeep, roughness: 0.8, metalness: 0.20, flatShading: true });
   const seamMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(C.violet).multiplyScalar(2.0), toneMapped: false });
-  const shell = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.62, 0.92, 12, 1, true), shellMat);
-  shell.position.y = 1.32;
-  const crown = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.20, 0.76), shellMat);
+  const shell = new THREE.Mesh(makeLatheShell([
+    [0.58, 0.88], [0.68, 0.88], [0.64, 1.02], [0.54, 1.24], [0.47, 1.50], [0.49, 1.66],
+    [0.42, 1.72], [0.36, 1.66], [0.42, 1.46], [0.50, 1.18], [0.58, 0.88]
+  ], 12), shellMat);
+  const crown = new THREE.Mesh(makeTaperBox(0.84, 0.84, 0.68, 0.68, 0.18), shellMat);
   crown.position.y = 1.76;
   const coreOct = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 0), seamMat);
-  coreOct.position.y = 0.96;
-  const seamCross1 = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.12, 0.12), seamMat); seamCross1.position.y = 1.15;
-  const seamCross2 = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 1.12), seamMat); seamCross2.position.y = 1.15;
+  coreOct.position.y = 1.02;
+  const seamCross1 = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.12, 0.12), seamMat); seamCross1.position.y = 1.18;
+  const seamCross2 = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 1.16), seamMat); seamCross2.position.y = 1.18;
   grp.add(shell, crown, coreOct, seamCross1, seamCross2);
   fxGroup.add(grp);
   return {
@@ -2552,6 +3371,8 @@ function startBossDeathProxy(pos, rotY) {
   spawnLocalLight(pos.x, 1.2, pos.z, C.hot, 36, 5.0, 0.22, 900, 'boss');
 }
 
+const ENEMY_GAIT_FREQ = { scooter: 5.2, sedan: 4.8, truck: 3.0, glitch: 0.0, boss: 2.2 };
+
 function updateEnemiesInstanced() {
   const counts = { scooter: 0, sedan: 0, truck: 0, glitch: 0, boss: 0 };
   let wraithMarkCount = 0;
@@ -2579,6 +3400,10 @@ function updateEnemiesInstanced() {
       if (e.critFlash > 0) batch.hitArr[idx] = 1.0 + Math.min(1.0, e.critFlash / 0.07);
       else batch.hitArr[idx] = e.hitFlash > 0 ? Math.min(1.0, e.hitFlash / 0.12) : 0.0;
       batch.phaseArr[idx] = type === 'boss' ? (vis.time * Math.PI + i) : (e.targetable ? 1.0 : 0.0);
+      batch.animArr[idx * 2] = type === 'glitch'
+        ? (vis.time * 2.6 + e.wobblePhase)
+        : (e.travel * (ENEMY_GAIT_FREQ[type] || 3.5) + e.wobblePhase);
+      batch.animArr[idx * 2 + 1] = ((e.wobblePhase / (Math.PI * 2)) % 1 + 1) % 1;
     }
 
     // Crisp camera-facing overhead HP bar (visible whenever enemy is visible)
@@ -2608,6 +3433,7 @@ function updateEnemiesInstanced() {
       b.mesh.instanceMatrix.needsUpdate = true;
       b.mesh.geometry.attributes.aInstHit.needsUpdate = true;
       b.mesh.geometry.attributes.aInstPhase.needsUpdate = true;
+      b.mesh.geometry.attributes.aInstAnim.needsUpdate = true;
     }
   }
   wraithMarkInst.count = wraithMarkCount;
@@ -2673,11 +3499,19 @@ const emberMat = new THREE.ShaderMaterial({
     varying vec3 vCol;
     varying vec2 vUv;
     void main() {
-      vec2 p = vUv * 2.0 - 1.0;
-      if (abs(p.x) + abs(p.y) > 1.15) discard;
-      gl_FragColor = vec4(vCol, 1.0);
+      float d = length(vUv * 2.0 - 1.0);
+      float a = 1.0 - smoothstep(0.25, 1.0, d);
+      a *= a;
+      float core = 1.0 - smoothstep(0.0, 0.45, d);
+      float peak = max(max(vCol.r, vCol.g), max(vCol.b, 0.001));
+      vec3 hotCore = vec3(1.0, 0.871, 0.539) * max(peak * 1.15, 2.2);
+      vec3 col = mix(vCol, hotCore, core * 0.82);
+      gl_FragColor = vec4(col, a);
     }
   `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
   side: THREE.DoubleSide,
   toneMapped: false
 });
@@ -2788,35 +3622,42 @@ function spawnChunk(x, y, z, vx, vy, vz, sx, sy, sz, baseHex = C.iron, reserved 
   slot.seq = ++vis.eventSeq;
 }
 
-// --- 3) Smoke: 24 lobe instances = 8 puff groups (opacity <= 0.22, life 0.35s, low below HP bars) ---
+// --- 3) Smoke: 24 soft radial billboard lobes = 8 puff groups (opacity <= 0.22, life 0.35s, low below HP bars) ---
 const SMOKE_GROUPS = 8, SMOKE_CAP = 24;
 const smokePool = [];
 for (let i = 0; i < SMOKE_CAP; i++) {
-  smokePool.push({ active: false, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, age: 0, dur: 0.35, seq: 0 });
+  smokePool.push({ active: false, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, age: 0, dur: 0.35, rot: 0, seq: 0 });
 }
-const smokeGeo = new THREE.OctahedronGeometry(1, 0);
+const smokeGeo = new THREE.PlaneGeometry(2, 2);
 const smokeAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(SMOKE_CAP), 1);
 smokeGeo.setAttribute('aSAlpha', smokeAlphaAttr);
 const smokeMat = new THREE.ShaderMaterial({
   vertexShader: `
     attribute float aSAlpha;
     varying float vAlpha;
+    varying vec2 vUv;
     void main() {
       vAlpha = aSAlpha;
+      vUv = uv;
       gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
     }
   `,
   fragmentShader: `
     varying float vAlpha;
+    varying vec2 vUv;
     void main() {
-      if (vAlpha < 0.005) discard;
-      // Non-luminous #39414F smoke
-      gl_FragColor = vec4(0.042, 0.054, 0.078, min(0.22, vAlpha));
+      float d = length(vUv * 2.0 - 1.0);
+      float mask = 1.0 - smoothstep(0.22, 1.0, d);
+      // Soft non-luminous #39414F soot smoke with subtle vertical density shading
+      vec3 col = mix(vec3(0.028, 0.036, 0.052), vec3(0.048, 0.062, 0.088), clamp(vUv.y, 0.0, 1.0));
+      gl_FragColor = vec4(col, min(0.22, vAlpha * mask));
     }
   `,
   transparent: true,
   depthTest: true,
   depthWrite: false,
+  blending: THREE.NormalBlending,
+  side: THREE.DoubleSide,
   toneMapped: false
 });
 const smokeInst = new THREE.InstancedMesh(smokeGeo, smokeMat, SMOKE_CAP);
@@ -2846,6 +3687,7 @@ function spawnSmokeGroup(x, y, z) {
     s.vz = Math.sin(ang) * 0.35;
     s.age = 0;
     s.dur = 0.35;
+    s.rot = vRng() * 6.28318;
     s.seq = seq;
   }
 }
@@ -2857,10 +3699,10 @@ for (let i = 0; i < MUZZLE_CAP; i++) {
   muzzlePool.push({ active: false, x: 0, y: 0, z: 0, age: 0, dur: 0.075, rad: 0.25, rot: 0, hot: 1, seq: 0 });
 }
 const muzzleStarGeo = (() => {
-  // Two crossed tapered diamond quads
-  const p1 = new THREE.PlaneGeometry(1, 0.34);
-  const p2 = new THREE.PlaneGeometry(0.34, 1);
-  const p3 = new THREE.PlaneGeometry(1, 0.34); p3.rotateY(Math.PI / 2);
+  // Two crossed camera-facing soft star rays + central soft radial bloom core
+  const p1 = new THREE.PlaneGeometry(1.15, 0.40);
+  const p2 = new THREE.PlaneGeometry(0.40, 1.15);
+  const p3 = new THREE.PlaneGeometry(0.72, 0.72);
   const g = mergePrimitives([{ geo: p1 }, { geo: p2 }, { geo: p3 }]);
   p1.dispose(); p2.dispose(); p3.dispose();
   return g;
@@ -2882,12 +3724,19 @@ const muzzleStarMat = new THREE.ShaderMaterial({
     varying vec3 vCol;
     varying vec2 vUv;
     void main() {
-      vec2 p = vUv * 2.0 - 1.0;
-      float d = abs(p.x) + abs(p.y);
-      if (d > 1.05) discard;
-      gl_FragColor = vec4(vCol * (1.2 - 0.5 * d), 1.0);
+      float d = length(vUv * 2.0 - 1.0);
+      float a = 1.0 - smoothstep(0.25, 1.0, d);
+      a *= a;
+      float core = 1.0 - smoothstep(0.0, 0.45, d);
+      float peak = max(max(vCol.r, vCol.g), max(vCol.b, 0.001));
+      vec3 hotCore = vec3(1.0, 0.871, 0.539) * max(peak * 1.15, 3.0);
+      vec3 col = mix(vCol, hotCore, core * 0.85);
+      gl_FragColor = vec4(col, a);
     }
   `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
   side: THREE.DoubleSide,
   toneMapped: false
 });
@@ -2971,10 +3820,11 @@ const ringInstMat = new THREE.ShaderMaterial({
     void main() {
       vec2 p = vUv * 2.0 - 1.0;
       float r = length(p);
-      float w = clamp(vParam.y, 0.02, 0.38);
-      float band = smoothstep(1.0 - w, 1.0 - w * 0.35, r) * smoothstep(1.0, 1.0 - w * 0.25, r);
+      float w = clamp(vParam.y, 0.03, 0.36);
+      float outerR = 0.98;
+      float innerR = max(0.02, outerR - w);
+      float band = smoothstep(innerR, innerR + w * 0.42, r) * (1.0 - smoothstep(outerR - w * 0.32, outerR, r));
       float a = band * vParam.x;
-      if (a < 0.01) discard;
       gl_FragColor = vec4(vCol, a);
     }
   `,
@@ -3012,12 +3862,14 @@ const rangePreviewMat = new THREE.ShaderMaterial({
     void main() {
       vec2 p = vUv * 2.0 - 1.0;
       float r = length(p);
-      float w = 0.10 / max(uRadius, 1.0);
-      float band = smoothstep(1.0 - w, 1.0 - w * 0.5, r) * smoothstep(1.0, 1.0 - w * 0.25, r);
+      float w = max(0.012, 0.10 / max(uRadius, 1.0));
+      float outerR = 0.99;
+      float innerR = outerR - w;
+      float band = smoothstep(innerR, innerR + w * 0.45, r) * (1.0 - smoothstep(outerR - w * 0.30, outerR, r));
       float ang = atan(p.y, p.x);
-      float dash = step(0.35, fract(ang * (uRadius * 2.4) / 6.28318));
+      float ph = fract(ang * (uRadius * 2.4) / 6.28318);
+      float dash = smoothstep(0.30, 0.38, ph) * (1.0 - smoothstep(0.91, 0.99, ph));
       float a = band * dash * 0.35;
-      if (a < 0.01) discard;
       gl_FragColor = vec4(vec3(1.0, 0.25, 0.027) * 1.4, a);
     }
   `,
@@ -3055,30 +3907,84 @@ for (let i = 0; i < AMBIENT_CAP; i++) {
     });
   }
 }
-const ambGeo = new THREE.PlaneGeometry(1, 1);
-const ambColAttr = new THREE.InstancedBufferAttribute(new Float32Array(AMBIENT_CAP * 3), 3);
-ambGeo.setAttribute('aACol', ambColAttr);
-const ambMat = new THREE.ShaderMaterial({
+// Separate soft radial batches within the 96-particle ambient cap:
+// 64 normal-blended soft snow dots + 32 additive soft-core rising cinders
+const CINDER_CAP = AMBIENT_CAP - SNOW_CAP;
+const snowGeo = new THREE.PlaneGeometry(1, 1);
+const snowColAttr = new THREE.InstancedBufferAttribute(new Float32Array(SNOW_CAP * 3), 3);
+snowGeo.setAttribute('aACol', snowColAttr);
+const snowMat = new THREE.ShaderMaterial({
   vertexShader: `
     attribute vec3 aACol;
     varying vec3 vCol;
+    varying vec2 vUv;
     void main() {
       vCol = aACol;
+      vUv = uv;
       gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
     }
   `,
-  fragmentShader: `varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 1.0); }`,
+  fragmentShader: `
+    varying vec3 vCol;
+    varying vec2 vUv;
+    void main() {
+      float d = length(vUv * 2.0 - 1.0);
+      float a = (1.0 - smoothstep(0.22, 1.0, d)) * 0.85;
+      gl_FragColor = vec4(vCol, a);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.NormalBlending,
   side: THREE.DoubleSide,
   toneMapped: false
 });
-const ambientInst = new THREE.InstancedMesh(ambGeo, ambMat, AMBIENT_CAP);
-ambientInst.frustumCulled = false;
-fxGroup.add(ambientInst);
+const snowInst = new THREE.InstancedMesh(snowGeo, snowMat, SNOW_CAP);
+snowInst.frustumCulled = false;
+fxGroup.add(snowInst);
+
+const cinderGeo = new THREE.PlaneGeometry(1, 1);
+const cinderColAttr = new THREE.InstancedBufferAttribute(new Float32Array(CINDER_CAP * 3), 3);
+cinderGeo.setAttribute('aACol', cinderColAttr);
+const cinderMat = new THREE.ShaderMaterial({
+  vertexShader: `
+    attribute vec3 aACol;
+    varying vec3 vCol;
+    varying vec2 vUv;
+    void main() {
+      vCol = aACol;
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vCol;
+    varying vec2 vUv;
+    void main() {
+      float d = length(vUv * 2.0 - 1.0);
+      float a = 1.0 - smoothstep(0.25, 1.0, d);
+      a *= a;
+      float core = 1.0 - smoothstep(0.0, 0.45, d);
+      float peak = max(max(vCol.r, vCol.g), max(vCol.b, 0.001));
+      vec3 hotCore = vec3(1.0, 0.871, 0.539) * max(peak * 1.15, 2.2);
+      vec3 col = mix(vCol, hotCore, core * 0.80);
+      gl_FragColor = vec4(col, a);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+  toneMapped: false
+});
+const cinderInst = new THREE.InstancedMesh(cinderGeo, cinderMat, CINDER_CAP);
+cinderInst.frustumCulled = false;
+fxGroup.add(cinderInst);
 
 // --- 7) Projectile Render Records (64 full instanced streams + overflow core-only markers) ---
 const BOLT_RENDER_CAP = 64, BOLT_CORE_CAP = 128, TRAIL_SEGS = 4;
 const bolts = [], boltPool = [];
-const boltCoreGeo = new THREE.OctahedronGeometry(1, 0);
+const boltCoreGeo = new THREE.IcosahedronGeometry(1, 0);
 const boltCoreCol = new THREE.InstancedBufferAttribute(new Float32Array(BOLT_CORE_CAP * 3), 3);
 boltCoreGeo.setAttribute('aBCol', boltCoreCol);
 const boltCoreMat = new THREE.ShaderMaterial({
@@ -3089,19 +3995,40 @@ const boltCoreMat = new THREE.ShaderMaterial({
 const boltCoreInst = new THREE.InstancedMesh(boltCoreGeo, boltCoreMat, BOLT_CORE_CAP);
 boltCoreInst.count = 0; boltCoreInst.frustumCulled = false; fxGroup.add(boltCoreInst);
 
-const boltSheathGeo = new THREE.OctahedronGeometry(1, 0);
+const boltSheathGeo = new THREE.IcosahedronGeometry(1, 0);
 const boltSheathCol = new THREE.InstancedBufferAttribute(new Float32Array(BOLT_RENDER_CAP * 3), 3);
 boltSheathGeo.setAttribute('aBCol', boltSheathCol);
 const boltSheathMat = new THREE.ShaderMaterial({
-  vertexShader: `attribute vec3 aBCol; varying vec3 vCol; void main() { vCol = aBCol; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
-  fragmentShader: `varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 0.85); }`,
+  vertexShader: `
+    attribute vec3 aBCol;
+    varying vec3 vCol;
+    varying vec3 vNrm;
+    varying vec3 vView;
+    void main() {
+      vCol = aBCol;
+      vec4 mv = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+      vNrm = normalize(mat3(modelViewMatrix) * mat3(instanceMatrix) * normal);
+      vView = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vCol;
+    varying vec3 vNrm;
+    varying vec3 vView;
+    void main() {
+      float ndv = abs(dot(normalize(vNrm), normalize(vView)));
+      float a = smoothstep(0.05, 0.85, ndv) * 0.82;
+      gl_FragColor = vec4(vCol, a);
+    }
+  `,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false
 });
 const boltSheathInst = new THREE.InstancedMesh(boltSheathGeo, boltSheathMat, BOLT_RENDER_CAP);
 boltSheathInst.count = 0; boltSheathInst.frustumCulled = false; fxGroup.add(boltSheathInst);
 
-// Tapered opaque emissive trail core + additive ribbon (4 segments per bolt = 256 instances each)
-const segUnitGeo = new THREE.CylinderGeometry(0.55, 1.0, 1.0, 5, 1, false);
+// Tapered opaque emissive trail core + soft fresnel additive ribbon (4 segments per bolt = 256 instances each)
+const segUnitGeo = new THREE.CylinderGeometry(0.55, 1.0, 1.0, 6, 1, false);
 segUnitGeo.rotateX(Math.PI / 2);
 const trailCoreGeo = segUnitGeo.clone();
 const trailCoreCol = new THREE.InstancedBufferAttribute(new Float32Array(BOLT_RENDER_CAP * TRAIL_SEGS * 3), 3);
@@ -3113,8 +4040,28 @@ const trailRibGeo = segUnitGeo.clone();
 const trailRibCol = new THREE.InstancedBufferAttribute(new Float32Array(BOLT_RENDER_CAP * TRAIL_SEGS * 3), 3);
 trailRibGeo.setAttribute('aBCol', trailRibCol);
 const trailRibMat = new THREE.ShaderMaterial({
-  vertexShader: `attribute vec3 aBCol; varying vec3 vCol; void main() { vCol = aBCol; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
-  fragmentShader: `varying vec3 vCol; void main() { gl_FragColor = vec4(vCol, 0.52); }`,
+  vertexShader: `
+    attribute vec3 aBCol;
+    varying vec3 vCol;
+    varying vec3 vNrm;
+    varying vec3 vView;
+    void main() {
+      vCol = aBCol;
+      vec4 mv = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+      vNrm = normalize(mat3(modelViewMatrix) * mat3(instanceMatrix) * normal);
+      vView = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vCol;
+    varying vec3 vNrm;
+    varying vec3 vView;
+    void main() {
+      float ndv = abs(dot(normalize(vNrm), normalize(vView)));
+      gl_FragColor = vec4(vCol, smoothstep(0.05, 0.78, ndv) * 0.56);
+    }
+  `,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false
 });
 const trailRibInst = new THREE.InstancedMesh(trailRibGeo, trailRibMat, BOLT_RENDER_CAP * TRAIL_SEGS);
@@ -3929,7 +4876,7 @@ function updateVisuals(vdt) {
     e.vy -= e.grav * vdt;
     if (e.y < 0.05) { e.y = 0.05; e.vy *= -0.35; e.vx *= 0.65; e.vz *= 0.65; }
     const k = e.life / e.maxLife;
-    const sc = e.size * (0.35 + 0.65 * k);
+    const sc = e.size * (0.45 + 0.75 * k) * 1.55;
     _m4.compose(_vA.set(e.x, e.y, e.z), camQuat, _s3.set(sc, sc, sc));
     emberInst.setMatrixAt(eCount, _m4);
     _cTmp.setHex(k > 0.65 && e.hot > 0.5 ? C.hot : C.fire).multiplyScalar(2.4 + k * 4.0);
@@ -3985,7 +4932,8 @@ function updateVisuals(vdt) {
     const k = s.age / s.dur;
     s.x += s.vx * vdt; s.y = Math.min(0.42, s.y + s.vy * vdt); s.z += s.vz * vdt;
     const rad = 0.18 + 0.32 * k;
-    _m4.compose(_vA.set(s.x, s.y, s.z), _q.identity(), _s3.set(rad, rad * 0.72, rad));
+    _q.copy(camQuat).multiply(_q2.setFromAxisAngle(_vD.set(0, 0, 1), s.rot + k * 0.45));
+    _m4.compose(_vA.set(s.x, s.y, s.z), _q, _s3.set(rad, rad * 0.84, rad));
     smokeInst.setMatrixAt(sCount, _m4);
     smokeAlphaAttr.setX(sCount, (1 - k) * 0.22);
     sCount++;
@@ -4051,10 +4999,11 @@ function updateVisuals(vdt) {
     ringParamAttr.needsUpdate = true;
   }
 
-  // 7) Ambient Snowfall (64 outside lane) & Rising Cinders (32 near tower), scaled by fallback ladder
+  // 7) Ambient Snowfall (64 soft blue-white normal-blended dots) & Rising Cinders (32 additive glowing sparks)
   const ambLimit = vis.perfRung >= 3 ? 24 : (vis.perfRung >= 1 ? 48 : AMBIENT_CAP);
   const snowLimit = Math.floor(ambLimit * (2 / 3));
-  let aCount = 0;
+  const cinderLimit = ambLimit - snowLimit;
+  let snCount = 0, ciCount = 0;
   for (let i = 0; i < AMBIENT_CAP; i++) {
     const a = ambientPool[i];
     if (a.snow) {
@@ -4063,26 +5012,31 @@ function updateVisuals(vdt) {
       a.y -= 0.35 * vdt;
       if (a.y < 0.15) a.y += 6.6;
       if (a.x > 13.5) a.x -= 27.0;
-      _m4.compose(_vA.set(a.x, a.y, a.z), camQuat, _s3.setScalar(a.size));
-      ambientInst.setMatrixAt(aCount, _m4);
-      _cTmp.setHex(C.frostHi).multiplyScalar(0.65);
-      ambColAttr.setXYZ(aCount, _cTmp.r, _cTmp.g, _cTmp.b);
-      aCount++;
+      const sc = a.size * 1.5;
+      _m4.compose(_vA.set(a.x, a.y, a.z), camQuat, _s3.setScalar(sc));
+      snowInst.setMatrixAt(snCount, _m4);
+      // Slightly blue-white snow dot, below bloom threshold (snow is not light)
+      _cTmp.setHex(0xD6E8F8).multiplyScalar(0.62);
+      snowColAttr.setXYZ(snCount, _cTmp.r, _cTmp.g, _cTmp.b);
+      snCount++;
     } else {
-      if ((i - SNOW_CAP) >= (ambLimit - snowLimit)) continue;
+      if ((i - SNOW_CAP) >= cinderLimit) continue;
       a.y += a.speed * vdt;
       if (a.y > 3.6) a.y = 0.45;
       const swayX = Math.sin(vis.time * 1.8 + a.phase) * 0.15;
       const swayZ = Math.cos(vis.time * 1.5 + a.phase) * 0.15;
-      _m4.compose(_vA.set(a.x + swayX, a.y, a.z + swayZ), camQuat, _s3.setScalar(a.size));
-      ambientInst.setMatrixAt(aCount, _m4);
-      _cTmp.setHex(C.fire).multiplyScalar(2.6);
-      ambColAttr.setXYZ(aCount, _cTmp.r, _cTmp.g, _cTmp.b);
-      aCount++;
+      const sc = a.size * 1.75;
+      _m4.compose(_vA.set(a.x + swayX, a.y, a.z + swayZ), camQuat, _s3.setScalar(sc));
+      cinderInst.setMatrixAt(ciCount, _m4);
+      _cTmp.setHex(C.fire).multiplyScalar(1.95);
+      cinderColAttr.setXYZ(ciCount, _cTmp.r, _cTmp.g, _cTmp.b);
+      ciCount++;
     }
   }
-  ambientInst.count = aCount;
-  if (aCount > 0) { ambientInst.instanceMatrix.needsUpdate = true; ambColAttr.needsUpdate = true; }
+  snowInst.count = snCount;
+  cinderInst.count = ciCount;
+  if (snCount > 0) { snowInst.instanceMatrix.needsUpdate = true; snowColAttr.needsUpdate = true; }
+  if (ciCount > 0) { cinderInst.instanceMatrix.needsUpdate = true; cinderColAttr.needsUpdate = true; }
 
   // 8) Projectile Render Records (64 full core + sheath + 4-seg tapered trail; overflow core-only markers)
   const coreR = 0.045 + 0.085 * D / (D + 12);
