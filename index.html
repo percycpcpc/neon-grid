@@ -58,6 +58,8 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
 .stat b{color:var(--amber);font-size:14px;letter-spacing:.5px;text-shadow:0 0 8px rgba(255,170,34,.55)}
 #lives{color:var(--cyan);text-shadow:0 0 8px rgba(0,232,255,.55)}
 #wave{color:var(--pink);text-shadow:0 0 8px rgba(255,42,133,.55)}
+#cores{color:var(--amber);text-shadow:0 0 9px rgba(255,170,34,.65)}
+.coreDiamond{display:inline-block;width:9px;height:9px;margin-right:5px;background:var(--amber);transform:rotate(45deg);box-shadow:0 0 8px rgba(255,170,34,.72)}
 
 .controls{pointer-events:auto;display:flex;gap:6px;margin-left:4px}
 .ctrl,.action{
@@ -168,6 +170,27 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
 }
 .modal button:hover{background:var(--teal);color:#061214}
 
+#techOverlay{z-index:8;overflow:auto;padding:24px}
+#techOverlay>div{width:min(1120px,96vw);max-height:92vh;overflow:auto;text-align:left;padding:22px}
+.techHead{display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--border-hi);padding-bottom:12px;margin-bottom:16px}
+.techHead h1{font-size:26px;margin:0 auto 0 0;letter-spacing:5px}
+.techHead .ctrl{margin:0}
+.techGrid{display:grid;grid-template-columns:repeat(5,minmax(150px,1fr));gap:14px;align-items:start}
+.techBranch{display:grid;gap:9px;padding:10px;border-top:2px solid var(--branch,var(--cyan));background:rgba(9,5,28,.62);box-shadow:inset 0 0 22px rgba(155,77,255,.08)}
+.techBranch h2{font-size:12px;letter-spacing:2px;color:var(--branch,var(--cyan));margin:0 0 3px}
+.techNode{position:relative;min-height:92px;margin:0;border:1px solid #3b3264;background:rgba(16,10,42,.95);padding:10px;color:var(--ink);clip-path:none}
+.techNode::before{content:"";position:absolute;left:-11px;top:50%;width:10px;border-top:1px solid var(--border-hi)}
+.techNode strong{display:block;color:var(--cyan);letter-spacing:.8px}
+.techNode small{display:block;margin-top:5px;color:#aab6d8;line-height:1.3}
+.techNode .cost{display:block;margin-top:7px;color:var(--amber)}
+.techNode.dark{filter:brightness(.28);color:transparent;pointer-events:none}.techNode.dark>*{visibility:hidden}
+.techNode.silhouette{filter:brightness(.52);color:#6e6890;pointer-events:none}.techNode.silhouette small,.techNode.silhouette .cost{visibility:hidden}
+.techNode.owned{background:linear-gradient(180deg,rgba(15,59,72,.95),rgba(19,15,55,.95));border-color:var(--cyan);box-shadow:inset 0 0 18px rgba(0,232,255,.14)}
+.techNode.maxed{border-color:var(--amber);box-shadow:0 0 12px rgba(255,170,34,.28),inset 0 0 16px rgba(255,170,34,.1)}
+.techActions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px;padding-top:14px;border-top:1px solid var(--border)}
+.danger{border-color:var(--pink)!important;color:var(--pink)!important;background:rgba(55,8,35,.72)!important}
+#confirmModal{z-index:10}#awayModal{z-index:9}
+
 #paused{
   position:absolute;inset:0;display:none;place-items:center;
   font-size:40px;font-weight:900;letter-spacing:10px;
@@ -184,6 +207,8 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
   #waveBox{top:94px;min-width:260px}
   #panel{top:102px;width:254px}
   .waveTitle{font-size:11px}
+  .techGrid{grid-template-columns:1fr 1fr}
+  #techOverlay{padding:8px}.techHead h1{font-size:19px}
 }
 </style>
 </head>
@@ -193,11 +218,13 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
  <div class="top">
   <div class="brand">NEON GRID</div>
   <div class="stat">¢ <b id="gold">220</b></div>
+  <div class="stat"><i class="coreDiamond"></i><b id="cores">0</b></div>
   <div class="stat">CORE <b id="lives">20</b></div>
-  <div class="stat"><span>WAVE </span><b id="wave">0/20</b></div>
+  <div class="stat"><span>WAVE </span><b id="wave">0 · S1</b></div>
   <div class="stat"><span>SCORE </span><b id="score">0</b></div>
   <div class="controls">
    <button class="ctrl" id="call">CALL +15</button>
+   <button class="ctrl" id="tech">TECH</button>
    <button class="ctrl active" id="speed">1×</button>
    <button class="ctrl" id="pause">Ⅱ</button>
    <button class="ctrl" id="mute">♫</button>
@@ -211,6 +238,9 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
  <div id="paused">PAUSED</div>
 </div>
 <div class="modal" id="end"><div><h1 id="endTitle">GRID HELD</h1><p id="endText"></p><button id="restart">REBOOT GRID</button></div></div>
+<div class="modal" id="techOverlay"><div><div class="techHead"><h1>GRID TECH</h1><span>CORES <b id="techCores">0</b></span><button class="ctrl" id="techClose">CLOSE</button></div><div id="techTree" class="techGrid"></div><div class="techActions"><button id="rebootTech">REBOOT GRID</button><button id="newGame" class="danger">NEW GAME / WIPE SAVE</button></div></div></div>
+<div class="modal" id="confirmModal"><div><h1 id="confirmTitle">CONFIRM</h1><p id="confirmText"></p><button id="confirmYes">CONFIRM</button><button id="confirmNo">CANCEL</button></div></div>
+<div class="modal" id="awayModal"><div><h1>WHILE YOU WERE AWAY</h1><p id="awayText"></p><button id="awayClose">RETURN TO GRID</button></div></div>
 
 <script type="module">
 import * as THREE from 'three';
@@ -253,6 +283,61 @@ const ENEMY = {
   boss:    { name:'BREACHER', hp:850, speed:.62,  reward:85, color:C.teal,   scale:[1.25,1.05,1.7] }
 };
 
+const SAVE_KEY = 'neon-grid-save-v1';
+const TECH = {
+  neon_dmg:   { name:'Neon Overdrive', desc:'Neon tower damage ×1.2', branch:'Neon', weight:'minor', ranks:3, costs:[2,3,5], requires:[], effect:{stat:'neonDamage',op:'mul',value:1.2} },
+  laser_dmg:  { name:'Coherent Burn', desc:'Laser ramp rate ×1.25', branch:'Laser', weight:'minor', ranks:3, costs:[2,3,5], requires:[], effect:{stat:'laserRamp',op:'mul',value:1.25} },
+  bass_dmg:   { name:'Subharmonic Force', desc:'Bass AoE damage ×1.2', branch:'Bass', weight:'minor', ranks:3, costs:[2,3,5], requires:[], effect:{stat:'bassDamage',op:'mul',value:1.2} },
+  holo_dmg:   { name:'Time Mirage', desc:'Holo stall effect ×1.15', branch:'Holo', weight:'minor', ranks:3, costs:[2,3,5], requires:[], effect:{stat:'holoStall',op:'mul',value:1.15} },
+  gold_boost: { name:'Credit Siphon', desc:'Gold per kill +10%', branch:'Utility', weight:'minor', ranks:3, costs:[3,4,6], requires:[], effect:{stat:'goldKill',op:'add',value:.1} },
+  start_gold: { name:'Seed Capital', desc:'Starting credits +150', branch:'Utility', weight:'minor', ranks:2, costs:[4,8], requires:[], effect:{stat:'startGold',op:'add',value:150} },
+  lives_up:   { name:'Core Plating', desc:'Maximum lives +5', branch:'Utility', weight:'minor', ranks:2, costs:[4,8], requires:[], effect:{stat:'maxLives',op:'add',value:5} },
+  core_drop:  { name:'Breach Mining', desc:'Boss core drops +1', branch:'Utility', weight:'major', ranks:2, costs:[8,14], requires:[], effect:{stat:'coreDrop',op:'add',value:1} },
+  offline_up: { name:'Ghost Protocol', desc:'Offline earnings +50%', branch:'Utility', weight:'major', ranks:2, costs:[6,10], requires:[], effect:{stat:'offlineRate',op:'add',value:.5} },
+  tower_cap:  { name:'Limit Break', desc:'Unlock tower level 4', branch:'Utility', weight:'keystone', ranks:1, costs:[20], requires:['neon_dmg','laser_dmg','bass_dmg','holo_dmg'], effect:{stat:'towerCap',op:'add',value:1} },
+  auto_call:  { name:'Autonomous Uplink', desc:'Auto-call after 6 seconds', branch:'Utility', weight:'keystone', ranks:1, costs:[12], requires:['gold_boost'], effect:{stat:'autoCall',op:'add',value:1} },
+  reboot_mult:{ name:'Recursive Grid', desc:'Reboot bonus becomes +40%', branch:'Utility', weight:'keystone', ranks:1, costs:[25], requires:['core_drop'], effect:{stat:'rebootRate',op:'add',value:.15} }
+};
+
+const cleanSave = raw => {
+  if (!raw || raw.v !== 1) return null;
+  const tech = {};
+  for (const [id, node] of Object.entries(TECH)) tech[id] = Math.max(0, Math.min(node.ranks, Number(raw.tech?.[id]) || 0));
+  return {
+    v:1, gold:Math.max(0, Number(raw.gold) || 0), lives:Math.max(0, Number(raw.lives) || 0),
+    wave:Math.max(0, Math.floor(Number(raw.wave) || 0)), sector:Math.max(1, Math.floor(Number(raw.sector) || 1)),
+    towers:Array.isArray(raw.towers) ? raw.towers.filter(t => Number.isInteger(t.pad) && TOWER[t.type]).map(t => ({pad:t.pad,type:t.type,level:Math.max(1,Math.min(4,Math.floor(Number(t.level)||1))) })) : [],
+    tech, cores:Math.max(0, Math.floor(Number(raw.cores) || 0)), reboots:Math.max(0, Math.floor(Number(raw.reboots) || 0)),
+    bestWave:Math.max(0, Math.floor(Number(raw.bestWave) || 0)), totalKills:Math.max(0, Math.floor(Number(raw.totalKills) || 0)),
+    lastSeen:Number(raw.lastSeen) || Date.now()
+  };
+};
+let loadedSave = null;
+try { loadedSave = cleanSave(JSON.parse(localStorage.getItem(SAVE_KEY))); } catch (_) { loadedSave = null; }
+const meta = loadedSave || cleanSave({ v:1, gold:220, lives:20, wave:0, sector:1, towers:[], tech:{}, cores:0, reboots:0, bestWave:0, totalKills:0, lastSeen:Date.now() });
+
+function composeStats() {
+  const out = { neonDamage:1, laserRamp:1, bassDamage:1, holoStall:1, goldKill:1, startGold:220, maxLives:20, coreDrop:0, offlineRate:1, towerCap:3, autoCall:0, rebootRate:.25 };
+  for (const [id, node] of Object.entries(TECH)) {
+    const rank = meta.tech[id] || 0;
+    if (!rank) continue;
+    if (node.effect.op === 'mul') out[node.effect.stat] *= Math.pow(node.effect.value, rank);
+    else out[node.effect.stat] += node.effect.value * rank;
+  }
+  out.rebootMultiplier = 1 + meta.reboots * out.rebootRate;
+  out.damageMultiplier = out.rebootMultiplier;
+  out.goldMultiplier = out.rebootMultiplier;
+  out.towers = Object.fromEntries(Object.entries(TOWER).map(([id, base]) => [id, {
+    ...base,
+    damage:base.damage * out.damageMultiplier * (id === 'neon' ? out.neonDamage : id === 'bass' ? out.bassDamage : 1)
+  }]));
+  out.enemies = Object.fromEntries(Object.entries(ENEMY).map(([id, base]) => [id, {
+    ...base, reward:Math.round(base.reward * out.goldKill * out.goldMultiplier)
+  }]));
+  return out;
+}
+let derived = composeStats();
+
 // Gameplay deterministic RNG (untouched by art/VFX calls so wave & phase sequences stay pure)
 let seed = 0x4e454f4e;
 function rng() {
@@ -273,9 +358,9 @@ function vRng() {
 }
 
 const state = {
-  gold:220, lives:20, wave:0, kills:0, score:0,
+  gold:meta.gold, lives:meta.lives, wave:meta.wave, sector:meta.sector, kills:0, score:0,
   speed:1, paused:false, over:false, countdown:8, waveActive:false,
-  spawnQueue:[], spawnTimer:0, selected:null, hover:null, time:0
+  spawnQueue:[], spawnTimer:0, selected:null, hover:null, time:0, awaitCall:!!loadedSave
 };
 
 // Visual-only state (screen shake, trauma pulse, portal surge)
@@ -1676,13 +1761,13 @@ function towerMesh(type, level = 1) {
   return g;
 }
 
-function buildTower(pad, type) {
-  const d = TOWER[type];
-  if (state.gold < d.cost) { sfx('error'); toast('INSUFFICIENT CREDITS'); return; }
-  state.gold -= d.cost;
+function createTower(pad, type, level = 1, charge = true) {
+  const d = derived.towers[type];
+  if (charge && state.gold < d.cost) { sfx('error'); toast('INSUFFICIENT CREDITS'); return null; }
+  if (charge) state.gold -= d.cost;
   const tower = {
-    kind:'tower', type, level:1, pad,
-    mesh: towerMesh(type, 1),
+    kind:'tower', type, level, pad,
+    mesh: towerMesh(type, level),
     cool:0, target:null, ramp:0, spent:d.cost,
     thump:0
   };
@@ -1693,18 +1778,29 @@ function buildTower(pad, type) {
   pad.tower = tower;
   towers.push(tower);
 
-  buildFlash(pad.x, pad.z, d.color, 1);
-  sfx('build');
-  state.selected = tower;
-  document.querySelector('#hint').style.opacity = '0';
-  renderPanel();
+  if (charge) {
+    buildFlash(pad.x, pad.z, d.color, 1);
+    sfx('build');
+    state.selected = tower;
+    document.querySelector('#hint').style.opacity = '0';
+    renderPanel();
+  }
   updateHUD();
+  return tower;
+}
+function buildTower(pad, type) { return createTower(pad, type, 1, true); }
+
+function upgradeCost(t) {
+  if (t.level === 3) return Math.round(derived.towers[t.type].cost * (0.7 + 0.35 * 2)) * 2;
+  return Math.round(derived.towers[t.type].cost * (0.7 + 0.35 * t.level));
+}
+function towerLevelDamage(t, normalStep) {
+  const level3 = 1 + normalStep * (Math.min(t.level, 3) - 1);
+  return t.level === 4 ? level3 * 1.8 : level3;
 }
 
-function upgradeCost(t) { return Math.round(TOWER[t.type].cost * (0.7 + 0.35 * t.level)); }
-
 function upgrade(t) {
-  if (t.level >= 3) return;
+  if (t.level >= derived.towerCap) return;
   const c = upgradeCost(t);
   if (state.gold < c) { sfx('error'); toast('INSUFFICIENT CREDITS'); return; }
   state.gold -= c;
@@ -1925,13 +2021,14 @@ function enemyVisual(type) {
 }
 
 function spawnEnemy(type) {
-  const d = ENEMY[type];
+  const d = derived.enemies[type];
   const pool = enemyPools[type] || enemyPools.sedan;
   const e = pool.pop() || {};
   e.type = type;
-  e.maxHp = d.hp * (1 + (state.wave - 1) * 0.115);
+  const sectorScale = Math.pow(1.35, state.sector - 1);
+  e.maxHp = d.hp * (1 + (state.wave - 1) * 0.115) * sectorScale;
   e.hp = e.maxHp;
-  e.speed = d.speed * (1 + (state.wave - 1) * 0.012);
+  e.speed = d.speed * (1 + (state.wave - 1) * 0.012) * (1 + Math.min(.30, .03 * (state.sector - 1)));
   e.reward = d.reward;
   e.pathI = 0;
   e.progress = 0;
@@ -1989,12 +2086,18 @@ function damage(e, n, color) {
   if (e.hp <= 0) {
     state.gold += e.reward;
     state.kills++;
+    meta.totalKills++;
     state.score = state.kills * 10 + state.wave * 100 + state.lives * 25;
     const isBoss = e.type === 'boss';
     burst(e.mesh.position, color, isBoss ? 24 : 11);
     spawnShockwave(e.mesh.position.x, 0.18, e.mesh.position.z, color, isBoss ? 0.85 : 0.42, isBoss ? 5.5 : 2.1);
     spawnLightFlash(e.mesh.position.x, 0.9, e.mesh.position.z, color, isBoss ? 48 : 24, isBoss ? 0.55 : 0.26);
-    if (isBoss) { vis.shake = Math.max(vis.shake, 0.5); vis.trauma = Math.max(vis.trauma, 0.85); }
+    if (isBoss) {
+      vis.shake = Math.max(vis.shake, 0.5); vis.trauma = Math.max(vis.trauma, 0.85);
+      const drop = 1 + Math.floor(state.sector / 2) + derived.coreDrop;
+      meta.cores += drop;
+      toast(`BREACHER CORE +${drop}`);
+    }
     sfx('kill');
     releaseEnemy(e);
     updateHUD();
@@ -2105,7 +2208,7 @@ function spawnShockwave(x, y, z, color, dur = 0.62, maxRadius = 4.0) {
 }
 
 function pulseAt(t, color) {
-  const r = TOWER[t.type].range * (1 + 0.14 * (t.level - 1));
+  const r = derived.towers[t.type].range * (1 + 0.14 * (Math.min(t.level, 3) - 1));
   spawnShockwave(t.pad.x, 0.22, t.pad.z, color, 0.6, r);
   spawnLightFlash(t.pad.x, 1.1, t.pad.z, color, 28, 0.32);
   t.thump = 1.0;
@@ -2191,7 +2294,7 @@ function beam(t, e, color) {
 // 9. WAVES & FIXED-STEP GAMEPLAY (LOGIC 100% PRESERVED)
 // ============================================================================
 function wavePlan(w) {
-  const q = [], n = 7 + w * 2;
+  const q = [], n = 7 + w * 2 + (state.sector - 1) * 2;
   for (let i = 0; i < n; i++) {
     let type = 'sedan';
     const r = rng();
@@ -2207,13 +2310,15 @@ function wavePlan(w) {
 }
 
 function startWave(early = false) {
-  if (state.waveActive || state.over || state.wave >= 20) return;
+  if (state.waveActive || state.over) return;
+  state.awaitCall = false;
   if (early) {
-    const bonus = Math.ceil(state.countdown) * 2;
+    const bonus = Math.round(Math.ceil(state.countdown) * 2 * derived.goldMultiplier);
     state.gold += bonus;
     toast(`EARLY CALL +${bonus}¢`);
   }
   state.wave++;
+  state.sector = Math.floor((state.wave - 1) / 20) + 1;
   state.waveActive = true;
   state.spawnQueue = wavePlan(state.wave);
   state.spawnTimer = 0.1;
@@ -2225,13 +2330,16 @@ function startWave(early = false) {
 
 function finishWave() {
   state.waveActive = false;
-  if (state.wave >= 20) { endGame(true); return; }
-  state.countdown = 9;
+  if (state.wave % 20 === 0) banner(`SECTOR ${state.wave / 20} CLEARED`);
+  state.sector = Math.floor(state.wave / 20) + 1;
+  meta.bestWave = Math.max(meta.bestWave, state.wave);
+  state.countdown = derived.autoCall ? 6 : 9;
   toast(`WAVE ${state.wave} SECURED`);
+  saveGame();
 }
 
 function nearestTargets(t) {
-  const range = TOWER[t.type].range * (1 + 0.14 * (t.level - 1));
+  const range = derived.towers[t.type].range * (1 + 0.14 * (Math.min(t.level, 3) - 1));
   const r2 = range * range;
   const out = [];
   for (let i = 0; i < enemies.length; i++) {
@@ -2245,8 +2353,8 @@ function nearestTargets(t) {
 }
 
 function tickTower(t, dt) {
-  const d = TOWER[t.type];
-  const rate = d.rate * (1 - 0.13 * (t.level - 1));
+  const d = derived.towers[t.type];
+  const rate = d.rate * (1 - 0.13 * (Math.min(t.level, 3) - 1));
   t.cool -= dt;
   if (t.thump > 0) t.thump = Math.max(0, t.thump - dt * 5);
 
@@ -2259,8 +2367,8 @@ function tickTower(t, dt) {
       return;
     }
     if (t.target !== e) { t.target = e; t.ramp = 0; }
-    t.ramp = Math.min(3, t.ramp + dt);
-    damage(e, d.damage * (1 + 0.55 * (t.level - 1)) * (1 + t.ramp * 0.55) * dt * 10, d.color);
+    t.ramp = Math.min(3, t.ramp + dt * derived.laserRamp);
+    damage(e, d.damage * towerLevelDamage(t, .55) * (1 + t.ramp * 0.55) * dt * 10, d.color);
     beam(t, e, d.color);
     return;
   }
@@ -2268,19 +2376,19 @@ function tickTower(t, dt) {
   if (t.cool > 0 || !targets.length) return;
   t.cool = rate;
   if (t.type === 'neon') {
-    fireBolt(t.mesh.position, targets[0], d.color, d.damage * (1 + 0.6 * (t.level - 1)));
+    fireBolt(t.mesh.position, targets[0], d.color, d.damage * towerLevelDamage(t, .6));
   } else if (t.type === 'bass') {
     pulseAt(t, d.color);
     for (let i = 0; i < targets.length; i++) {
       const e = targets[i];
-      damage(e, d.damage * (1 + 0.48 * (t.level - 1)), d.color);
+      damage(e, d.damage * towerLevelDamage(t, .48), d.color);
       e.slow = 0.68;
       e.slowT = 1.25 + 0.25 * t.level;
     }
     sfx('bass');
   } else {
     const e = targets[0];
-    e.stall = Math.max(e.stall, 1.05 + 0.38 * t.level);
+    e.stall = Math.max(e.stall, (1.05 + 0.38 * Math.min(t.level, 3)) * derived.holoStall);
     pulseAt(t, d.color);
     sfx('holo');
   }
@@ -2336,8 +2444,10 @@ function sim(dt) {
 
   // Wave spawner
   if (!state.waveActive) {
-    state.countdown -= dt;
-    if (state.countdown <= 0) startWave(false);
+    if (!state.awaitCall) {
+      state.countdown -= dt;
+      if (state.countdown <= 0) startWave(false);
+    }
   } else {
     state.spawnTimer -= dt;
     if (state.spawnQueue.length && state.spawnTimer <= 0) {
@@ -2560,26 +2670,27 @@ function renderPanel() {
   p.style.display = 'block';
   if (s.mesh?.userData.kind === 'pad' && !s.tower) {
     p.innerHTML = `<div class="pTitle">DEPLOY SIGN</div><div class="pSub">Sidewalk node // choose a countermeasure</div>` +
-      Object.entries(TOWER).map(([k, d]) =>
+      Object.entries(derived.towers).map(([k, d]) =>
         `<button class="card" data-build="${k}"><strong class="${k === 'neon' ? 'pink' : k === 'laser' ? 'cyan' : k === 'bass' ? 'purple' : 'teal'}"><span>${d.name}</span><span>${d.cost}¢</span></strong><small>${d.info}<br>DMG ${d.damage || '—'} · RNG ${d.range} · RATE ${d.rate}s</small></button>`
       ).join('');
     p.querySelectorAll('[data-build]').forEach(b => b.onclick = () => buildTower(s, b.dataset.build));
   } else {
     const t = s.kind === 'tower' ? s : s.tower;
     if (!t) { p.style.display = 'none'; return; }
-    const d = TOWER[t.type], up = upgradeCost(t), sellVal = Math.floor(t.spent * 0.65);
-    p.innerHTML = `<div class="pTitle">${d.name.toUpperCase()}</div><div class="pSub">LEVEL ${t.level}/3 // ${d.info}<br>DMG ${d.damage ? Math.round(d.damage * (1 + 0.55 * (t.level - 1))) : '—'} · RNG ${(d.range * (1 + 0.14 * (t.level - 1))).toFixed(1)} · RATE ${(d.rate * (1 - 0.13 * (t.level - 1))).toFixed(2)}s</div><button class="card action" id="up" ${t.level >= 3 ? 'disabled' : ''}><strong><span>${t.level >= 3 ? 'MAX LEVEL' : 'UPGRADE → L' + (t.level + 1)}</span><span>${t.level >= 3 ? '' : up + '¢'}</span></strong></button><button class="card action" id="sell"><strong><span>RECYCLE</span><span>+${sellVal}¢</span></strong></button>`;
+    const d = derived.towers[t.type], up = upgradeCost(t), sellVal = Math.floor(t.spent * 0.65), cap = derived.towerCap;
+    p.innerHTML = `<div class="pTitle">${d.name.toUpperCase()}</div><div class="pSub">LEVEL ${t.level}/${cap} // ${d.info}<br>DMG ${d.damage ? Math.round(d.damage * towerLevelDamage(t, t.type === 'neon' ? .6 : t.type === 'bass' ? .48 : .55)) : '—'} · RNG ${(d.range * (1 + 0.14 * (Math.min(t.level,3) - 1))).toFixed(1)} · RATE ${(d.rate * (1 - 0.13 * (Math.min(t.level,3) - 1))).toFixed(2)}s</div><button class="card action" id="up" ${t.level >= cap ? 'disabled' : ''}><strong><span>${t.level >= cap ? 'MAX LEVEL' : 'UPGRADE → L' + (t.level + 1)}</span><span>${t.level >= cap ? '' : up + '¢'}</span></strong></button><button class="card action" id="sell"><strong><span>RECYCLE</span><span>+${sellVal}¢</span></strong></button>`;
     p.querySelector('#up').onclick = () => upgrade(t);
     p.querySelector('#sell').onclick = () => sell(t);
   }
 }
 
 function updateHUD() {
-  document.querySelector('#gold').textContent = state.gold;
+  document.querySelector('#gold').textContent = Math.floor(state.gold);
+  document.querySelector('#cores').textContent = meta.cores;
   document.querySelector('#lives').textContent = state.lives;
-  document.querySelector('#wave').textContent = `${state.wave}/20`;
+  document.querySelector('#wave').textContent = `${state.wave} · S${state.sector}`;
   document.querySelector('#score').textContent = state.score;
-  document.querySelector('#call').disabled = state.waveActive || state.over || state.wave >= 20;
+  document.querySelector('#call').disabled = state.waveActive || state.over;
 }
 
 function updateCountdown() {
@@ -2588,7 +2699,7 @@ function updateCountdown() {
     : 'UPLINK RECHARGING';
   document.querySelector('#countdown').textContent = state.waveActive
     ? 'Hold the boulevard'
-    : `Next breach in ${Math.max(0, state.countdown).toFixed(1)}s — early-call bonus ${Math.ceil(Math.max(0, state.countdown)) * 2}¢`;
+    : state.awaitCall ? 'Defense restored // press CALL to resume' : `Next breach in ${Math.max(0, state.countdown).toFixed(1)}s — early-call bonus ${Math.ceil(Math.max(0, state.countdown)) * 2}¢`;
 }
 
 let bannerTimer = 0, toastTimer = 0;
@@ -2605,7 +2716,110 @@ function toast(x) {
   toastTimer = setTimeout(() => e.classList.remove('show'), 1100);
 }
 
+function saveGame() {
+  const snapshot = {
+    v:1,
+    gold:Math.floor(state.gold), lives:state.lives,
+    wave:Math.max(0, state.wave - (state.waveActive ? 1 : 0)),
+    sector:state.waveActive ? Math.floor(Math.max(0, state.wave - 1) / 20) + 1 : state.sector,
+    towers:towers.map(t => ({ pad:pads.indexOf(t.pad), type:t.type, level:t.level })),
+    tech:{...meta.tech}, cores:meta.cores, reboots:meta.reboots,
+    bestWave:meta.bestWave, totalKills:meta.totalKills, lastSeen:Date.now()
+  };
+  Object.assign(meta, snapshot);
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(snapshot)); } catch (_) {}
+  return snapshot;
+}
+
+function techRevealStates() {
+  const ids = Object.keys(TECH), adj = Object.fromEntries(ids.map(id => [id, new Set()]));
+  const byBranch = {};
+  for (const id of ids) (byBranch[TECH[id].branch] ||= []).push(id);
+  for (const list of Object.values(byBranch)) for (let i = 1; i < list.length; i++) { adj[list[i-1]].add(list[i]); adj[list[i]].add(list[i-1]); }
+  for (const [id, node] of Object.entries(TECH)) for (const req of node.requires) { adj[id].add(req); adj[req].add(id); }
+  const owned = new Set(ids.filter(id => (meta.tech[id] || 0) > 0));
+  const named = new Set(ids.filter(id => ![...adj[id]].some(n => TECH[n].branch === TECH[id].branch && ids.indexOf(n) < ids.indexOf(id))));
+  for (const id of owned) { named.add(id); for (const n of adj[id]) named.add(n); }
+  const silhouette = new Set();
+  for (const id of named) for (const n of adj[id]) if (!named.has(n) && !owned.has(n)) silhouette.add(n);
+  return Object.fromEntries(ids.map(id => [id, owned.has(id) ? 'owned' : named.has(id) ? 'named' : silhouette.has(id) ? 'silhouette' : 'dark']));
+}
+
+function canBuyTech(id) {
+  const node = TECH[id], rank = meta.tech[id] || 0;
+  return rank < node.ranks && node.requires.every(req => (meta.tech[req] || 0) > 0) && meta.cores >= node.costs[rank];
+}
+
+function buyTech(id) {
+  const node = TECH[id], rank = meta.tech[id] || 0;
+  if (!canBuyTech(id)) { sfx('error'); return; }
+  meta.cores -= node.costs[rank];
+  meta.tech[id] = rank + 1;
+  derived = composeStats();
+  if (id === 'lives_up') state.lives += node.effect.value;
+  saveGame(); renderTech(); updateHUD(); renderPanel(); sfx('build');
+}
+
+function renderTech() {
+  const tree = document.querySelector('#techTree'), states = techRevealStates();
+  document.querySelector('#techCores').textContent = meta.cores;
+  const branches = ['Neon','Laser','Bass','Holo','Utility'];
+  const colors = { Neon:'var(--pink)', Laser:'var(--cyan)', Bass:'var(--purple)', Holo:'var(--teal)', Utility:'var(--amber)' };
+  tree.innerHTML = branches.map(branch => {
+    const nodes = Object.entries(TECH).filter(([,n]) => n.branch === branch).map(([id,n]) => {
+      const rank = meta.tech[id] || 0, stateName = states[id], maxed = rank >= n.ranks;
+      const label = stateName === 'silhouette' ? '???' : stateName === 'dark' ? 'LOCKED SIGNAL' : n.name;
+      const cost = maxed ? 'MAXED' : `${n.costs[rank]} CORES`;
+      const disabled = stateName !== 'named' && stateName !== 'owned' || !canBuyTech(id);
+      return `<button class="techNode ${stateName} ${maxed?'maxed':''}" data-tech="${id}" ${disabled?'disabled':''}><strong>${label}</strong><small>${n.weight.toUpperCase()} // ${n.desc}<br>RANK ${rank}/${n.ranks}</small><span class="cost">${cost}</span></button>`;
+    }).join('');
+    return `<section class="techBranch" style="--branch:${colors[branch]}"><h2>${branch.toUpperCase()}</h2>${nodes}</section>`;
+  }).join('');
+  tree.querySelectorAll('[data-tech]').forEach(el => el.onclick = () => buyTech(el.dataset.tech));
+  const reboot = document.querySelector('#rebootTech');
+  reboot.disabled = meta.bestWave < 20;
+  reboot.textContent = meta.bestWave < 20 ? 'REBOOT LOCKED // CLEAR SECTOR 1' : `REBOOT GRID // +${Math.floor(meta.bestWave / 5)} CORES`;
+}
+
+function askConfirm(title, html, onYes) {
+  const modal = document.querySelector('#confirmModal');
+  document.querySelector('#confirmTitle').textContent = title;
+  document.querySelector('#confirmText').innerHTML = html;
+  modal.style.display = 'grid';
+  document.querySelector('#confirmYes').onclick = () => { modal.style.display = 'none'; onYes(); };
+  document.querySelector('#confirmNo').onclick = () => { modal.style.display = 'none'; };
+}
+
+function clearRun() {
+  while (enemies.length) releaseEnemy(enemies[enemies.length - 1]);
+  while (bolts.length) releaseBolt(bolts[bolts.length - 1]);
+  while (towers.length) {
+    const t = towers.pop(); world.remove(t.mesh);
+    const pi = pickables.indexOf(t.mesh); if (pi >= 0) pickables.splice(pi, 1);
+    t.pad.tower = null;
+  }
+  state.gold = derived.startGold; state.lives = derived.maxLives; state.wave = 0; state.sector = 1;
+  state.kills = 0; state.score = 0; state.over = false; state.paused = false; state.waveActive = false;
+  state.spawnQueue.length = 0; state.countdown = 8; state.awaitCall = true; state.selected = null;
+  document.querySelector('#end').style.display = 'none'; document.querySelector('#paused').style.display = 'none';
+  renderPanel(); updateHUD(); updateCountdown();
+}
+
+function requestReboot() {
+  if (meta.bestWave < 20) { clearRun(); saveGame(); return; }
+  const gain = Math.floor(meta.bestWave / 5), nextRate = (meta.tech.reboot_mult ? 40 : 25), nextBonus = (meta.reboots + 1) * nextRate;
+  askConfirm('GRID REBOOT', `Reboot the grid? Towers, gold and wave progress reset.<br>You gain <b>${gain} cores</b> and a permanent <b>+${nextBonus}% damage & gold bonus</b>.`, () => {
+    meta.cores += gain; meta.reboots++; derived = composeStats(); clearRun(); saveGame(); renderTech();
+  });
+}
+
+function wipeSave() { localStorage.removeItem(SAVE_KEY); location.reload(); }
+
 document.querySelector('#call').onclick = () => startWave(true);
+document.querySelector('#tech').onclick = () => { renderTech(); document.querySelector('#techOverlay').style.display = 'grid'; };
+document.querySelector('#techClose').onclick = () => { document.querySelector('#techOverlay').style.display = 'none'; };
+document.querySelector('#rebootTech').onclick = requestReboot;
+document.querySelector('#newGame').onclick = () => askConfirm('NEW GAME', 'Erase all progression, tech, cores and records?', wipeSave);
 document.querySelector('#speed').onclick = () => {
   state.speed = state.speed === 1 ? 2 : 1;
   document.querySelector('#speed').textContent = state.speed + '×';
@@ -2616,7 +2830,7 @@ document.querySelector('#pause').onclick = () => {
   document.querySelector('#paused').style.display = state.paused ? 'grid' : 'none';
   document.querySelector('#pause').classList.toggle('active', state.paused);
 };
-document.querySelector('#restart').onclick = () => location.reload();
+document.querySelector('#restart').onclick = requestReboot;
 
 let audio = null, muted = false, audioUnlocked = false;
 addEventListener('pointerdown', e => { if (!e.isTrusted) return; audioUnlocked = true; if (audio && audio.ctx.state === 'suspended') audio.ctx.resume(); }, { passive: true });
@@ -2658,7 +2872,8 @@ function endGame(win) {
   const m = document.querySelector('#end');
   m.style.display = 'grid';
   document.querySelector('#endTitle').textContent = win ? 'GRID HELD' : 'CORE BREACHED';
-  document.querySelector('#endText').innerHTML = `${win ? 'All 20 breach attempts were repelled.' : 'The rogue network reached the uplink.'}<br><br>KILLS ${state.kills} · WAVES ${state.wave} · LIVES ${state.lives}<br>FINAL SCORE <b>${state.score}</b>`;
+  document.querySelector('#endText').innerHTML = `${win ? 'The grid remains online.' : 'The rogue network reached the uplink.'}<br><br>KILLS ${state.kills} · WAVES ${state.wave} · LIVES ${state.lives}<br>FINAL SCORE <b>${state.score}</b>`;
+  document.querySelector('#restart').textContent = meta.bestWave >= 20 ? 'REBOOT GRID' : 'RETRY GRID';
   sfx(win ? 'wave' : 'leak');
 }
 
@@ -2676,7 +2891,7 @@ function showRangeAndPads() {
   const s = state.hover || state.selected;
   const t = s?.kind === 'tower' ? s : s?.tower;
   if (t) {
-    const r = TOWER[t.type].range * (1 + 0.14 * (t.level - 1));
+    const r = derived.towers[t.type].range * (1 + 0.14 * (Math.min(t.level, 3) - 1));
     rangeRing.visible = true;
     rangeRing.position.x = t.pad.x;
     rangeRing.position.z = t.pad.z;
@@ -2754,11 +2969,35 @@ function frame(now) {
   composer.render();
 }
 requestAnimationFrame(frame);
+
+if (loadedSave) {
+  for (const savedTower of loadedSave.towers) {
+    const pad = pads[savedTower.pad];
+    if (!pad || pad.tower) continue;
+    const level = Math.min(savedTower.level, derived.towerCap);
+    const t = createTower(pad, savedTower.type, level, false);
+    for (let at = 1; at < level; at++) t.spent += upgradeCost({ type:t.type, level:at });
+  }
+  const elapsed = Math.min(Math.max(0, Date.now() - loadedSave.lastSeen), 8 * 60 * 60 * 1000);
+  if (elapsed >= 60000) {
+    const rate = 10 * state.sector * derived.rebootMultiplier * derived.offlineRate;
+    const award = Math.floor(elapsed / 60000 * rate);
+    state.gold += award;
+    document.querySelector('#awayText').innerHTML = `The grid held the line: <b>+${award} credits</b>`;
+    document.querySelector('#awayModal').style.display = 'grid';
+  }
+}
+document.querySelector('#awayClose').onclick = () => { document.querySelector('#awayModal').style.display = 'none'; saveGame(); };
+setInterval(saveGame, 5000);
+addEventListener('beforeunload', saveGame);
 updateHUD();
 updateCountdown();
 
 window.__ng = {
   state,
+  meta,
+  save: saveGame,
+  wipe: wipeSave,
   spawnWave: () => startWave(true),
   addGold: n => { state.gold += Number(n) || 0; updateHUD(); },
   setSpeed: n => {
