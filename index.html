@@ -23,6 +23,8 @@
   --vermilion:#F34D3D;
   --violet:#AE83DB;
 }
+/* Frostpunk-referenced ledger-and-iron chrome: no colored glow, amber reserved for action. */
+:root{--panel:rgba(16,19,24,.96);--border:#6E788766;--border-hi:#6E7887;--ink:#E8E6DF;--muted:#9AA3AD}
 *{box-sizing:border-box}
 html,body{
   margin:0;width:100%;height:100%;overflow:hidden;
@@ -36,10 +38,7 @@ button:focus-visible{outline:2px solid var(--frost);outline-offset:2px}
 canvas{width:100%!important;height:100%!important;image-rendering:pixelated;image-rendering:crisp-edges;cursor:crosshair;display:block}
 
 #hud{position:fixed;inset:0;pointer-events:none}
-.top{
-  display:flex;align-items:center;gap:8px;padding:12px 16px 18px;
-  background:linear-gradient(180deg,rgba(25,29,40,.94) 0%,rgba(25,29,40,.52) 68%,transparent 100%);
-}
+.top{display:flex;align-items:center;gap:8px;padding:7px 12px;background:linear-gradient(180deg,rgba(27,30,35,.98),rgba(16,19,24,.96));border-bottom:1px solid #6E788766;box-shadow:0 3px 12px #0008}
 .brand{
   font-size:20px;font-weight:900;letter-spacing:5px;color:var(--ink);margin-right:auto;
   display:flex;align-items:center;gap:10px;
@@ -56,6 +55,9 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
   clip-path:polygon(5px 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%,0 5px);
   box-shadow:0 3px 10px rgba(0,0,0,.45),inset 0 1px 0 rgba(116,123,135,.22);
 }
+.stat,.ctrl,.action,#waveBox,#upgradeBar,.upgradeCard,.modal>div,#techOverlay .techNode{position:relative;background:linear-gradient(180deg,rgba(30,34,40,.98),rgba(16,19,24,.98));border:1px solid #6E788766;box-shadow:0 4px 14px #0008,inset 0 1px #ffffff0a;clip-path:polygon(5px 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%,0 5px)}
+.stat::before,.upgradeCard::before,.modal>div::before,#techOverlay .techNode::before{content:"";position:absolute;inset:3px;pointer-events:none;background:radial-gradient(circle at 2px 2px,#9AA3AD 0 1.5px,transparent 1.8px),radial-gradient(circle at calc(100% - 2px) 2px,#9AA3AD 0 1.5px,transparent 1.8px),radial-gradient(circle at 2px calc(100% - 2px),#9AA3AD 0 1.5px,transparent 1.8px),radial-gradient(circle at calc(100% - 2px) calc(100% - 2px),#9AA3AD 0 1.5px,transparent 1.8px);opacity:.65}
+.stat b,.upgradeCard strong,.upgradeCard em,.techHead b{font-variant-numeric:tabular-nums}
 .stat b{color:var(--ink);font-size:13.5px;letter-spacing:.4px}
 #gold{color:var(--ember)}
 #cores{color:var(--hot)}
@@ -157,6 +159,8 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
   background:linear-gradient(180deg,#4A3C31 0%,#392E26 100%);
 }
 .upgradeCard strong{display:flex;justify-content:space-between;color:var(--ink);font-size:11px;letter-spacing:.5px}
+.upgradeCard strong span:first-child{text-transform:uppercase;letter-spacing:.12em;text-shadow:0 1px #000}
+.rankPips{display:flex!important;gap:3px;align-items:center}.rankPips i{display:block;width:7px;height:7px;border:1px solid #6E7887;background:#15181d}.rankPips i.on{background:#9AA3AD}.costDiamond{display:inline-block;width:7px;height:7px;background:var(--ember);transform:rotate(45deg);margin-right:7px}
 .upgradeCard.affordable strong span:first-child{color:var(--hot)}
 .upgradeCard small{display:block;color:var(--muted);margin-top:4px;font-size:9.5px;line-height:1.3}
 .upgradeCard em{display:block;color:var(--ember);font-size:10px;font-style:normal;font-weight:700;margin-top:3px}
@@ -201,6 +205,7 @@ canvas{width:100%!important;height:100%!important;image-rendering:pixelated;imag
   clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px);
   box-shadow:0 18px 42px rgba(0,0,0,.72);
 }
+.modal>div{outline:1px solid #0b0d10;outline-offset:-5px}.modal h1,.techHead h1{font-family:"Arial Narrow","Roboto Condensed",Impact,sans-serif;text-transform:uppercase;letter-spacing:.12em;border-bottom:1px solid #6E788766;padding-bottom:10px;color:var(--ink)}
 .modal h1{font-size:34px;letter-spacing:6px;color:var(--hot);margin:0 0 12px}
 .modal p{color:var(--muted);line-height:1.65;font-size:13px}
 .modal p b{color:var(--ember);font-size:15px}
@@ -326,7 +331,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 // 1. KILNHEART PALETTE, FROZEN GAMEPLAY CONSTANTS & DETERMINISTIC SEEDED RNGS
 // ============================================================================
 const C = {
-  ground:    0x191D28, // Ground / base charcoal
+  ground:    0x6E7887, // Pale snow-dusted ash
   causeway:  0x303541, // Causeway walking surface
   ash:       0x747B87, // Structural ash
   ashDark:   0x343A45, // Shaded structural recesses
@@ -471,8 +476,8 @@ const vis = {
   camKickDirX: 0,
   camKickDirY: 0,
   camKickPx: 0,
-  baseCamPos: new THREE.Vector3(12, 18.8, 25.5),
-  baseCamLook: new THREE.Vector3(-0.3, 0.35, -0.55),
+  baseCamPos: new THREE.Vector3(15.5, 24.5, 28.5),
+  baseCamLook: new THREE.Vector3(0, 0.18, 0),
   critAccentT: 0,
   critAccentDur: 0.07,
   critAccentCooldown: 0,
@@ -1121,6 +1126,34 @@ const skyMat = new THREE.ShaderMaterial({
 backdropGroup.add(new THREE.Mesh(new THREE.SphereGeometry(140, 18, 12), skyMat));
 
 // Ground charcoal deck (#191D28, roughness 0.95, metalness 0, canvas ash map + broad ±8% shader mottling)
+// Persistent 512px snow deformation field. Uploads are capped at 15Hz.
+const TRAIL_SIZE = 512, TRAIL_WORLD = 30;
+const trailCanvas = document.createElement('canvas');
+trailCanvas.width = trailCanvas.height = TRAIL_SIZE;
+const trailCtx = trailCanvas.getContext('2d', { alpha:false });
+trailCtx.fillStyle = '#ffffff'; trailCtx.fillRect(0, 0, TRAIL_SIZE, TRAIL_SIZE);
+const trailTex = new THREE.CanvasTexture(trailCanvas);
+trailTex.colorSpace = THREE.NoColorSpace;
+trailTex.minFilter = trailTex.magFilter = THREE.LinearFilter;
+trailTex.generateMipmaps = false;
+let trailUploadAcc = 0, trailFadeAcc = 0, trailDirty = true;
+function makeTrailBrush(size, melt) {
+  const c=document.createElement('canvas'); c.width=c.height=size;
+  const x=c.getContext('2d'), g=x.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+  g.addColorStop(0,melt?'rgba(24,28,34,.95)':'rgba(35,40,48,.76)');
+  g.addColorStop(melt?.72:.5,melt?'rgba(255,137,46,.28)':'rgba(57,65,79,.58)');
+  g.addColorStop(1,'rgba(110,120,135,0)'); x.fillStyle=g; x.fillRect(0,0,size,size); return c;
+}
+const trailBrush=makeTrailBrush(48,false), meltBrush=makeTrailBrush(128,true);
+function stampSnow(x, z, angle, radius = 0.35, melt = false) {
+  const px = (x / TRAIL_WORLD + 0.5) * TRAIL_SIZE, py = (0.5 - z / TRAIL_WORLD) * TRAIL_SIZE;
+  const rr = radius * TRAIL_SIZE / TRAIL_WORLD;
+  const brush=melt?meltBrush:trailBrush;
+  trailCtx.save(); trailCtx.translate(px, py); trailCtx.rotate(-angle); trailCtx.scale(1.45, .72);
+  trailCtx.drawImage(brush,-rr,-rr,rr*2,rr*2); trailCtx.restore();
+  trailDirty = true;
+}
+
 const groundMat = (() => {
   const mat = new THREE.MeshStandardMaterial({
     color: C.ground,
@@ -1130,24 +1163,29 @@ const groundMat = (() => {
     flatShading: true
   });
   mat.map.repeat.set(6, 6);
-  mat.customProgramCacheKey = () => 'kh-ground';
+  mat.customProgramCacheKey = () => 'kh-ground-snow-v2';
   mat.onBeforeCompile = sh => {
+    sh.uniforms.uTrailMap = { value: trailTex };
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', `#include <common>\nvarying vec3 vWPos;`)
       .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>\nvarying vec3 vWPos;`)
+      .replace('#include <common>', `#include <common>\nvarying vec3 vWPos;\nuniform sampler2D uTrailMap;`)
       .replace('#include <map_fragment>', `#include <map_fragment>
         float m1 = sin(vWPos.x * 0.42 + 1.1) * cos(vWPos.z * 0.38 - 0.7);
         float m2 = sin((vWPos.x + vWPos.z) * 0.21 + 2.4) * 0.5;
         float mottle = 1.0 + clamp((m1 * 0.6 + m2 * 0.4), -1.0, 1.0) * 0.08;
-        diffuseColor.rgb *= mottle;
+        vec2 trailUv = vWPos.xz / 30.0 + 0.5;
+        float snow = texture2D(uTrailMap, trailUv).r;
+        vec3 snowCol = vec3(0.155, 0.188, 0.242);
+        vec3 ashCol = vec3(0.041, 0.052, 0.070);
+        diffuseColor.rgb = mix(ashCol, snowCol, smoothstep(0.18, 0.92, snow)) * mottle;
       `);
   };
   return mat;
 })();
 
-const ground = new THREE.Mesh(new THREE.BoxGeometry(24, 1.2, 24), groundMat);
+const ground = new THREE.Mesh(new THREE.BoxGeometry(30, 1.2, 30), groundMat);
 ground.position.y = -0.64;
 ground.receiveShadow = true;
 world.add(ground);
@@ -1235,6 +1273,9 @@ const slagMat = new THREE.ShaderMaterial({
 
 // Ash Causeway walking slabs, curb stones (.12 high), broken retaining walls (.35 high), and slag channels
 let totalPathLen = 0;
+const legacyCauseway = new THREE.Group();
+legacyCauseway.visible = false;
+world.add(legacyCauseway);
 (() => {
   const slabMats = new THREE.MeshStandardMaterial({
     color: 0xffffff, map: ashAtlasTex, roughness: 0.90, metalness: 0.0, flatShading: true
@@ -1265,7 +1306,7 @@ let totalPathLen = 0;
     const bed = new THREE.Mesh(new THREE.BoxGeometry(bedW, 0.06, bedD), wallGeoMat);
     bed.position.set(cx, -0.01, cz);
     bed.receiveShadow = true;
-    world.add(bed);
+    legacyCauseway.add(bed);
 
     // Broad irregular ash walking slabs (1.2 - 1.8 unit joints)
     let cursor = -0.95;
@@ -1349,7 +1390,7 @@ let totalPathLen = 0;
     }
     im.instanceMatrix.needsUpdate = true;
     if (useTint && im.instanceColor) im.instanceColor.needsUpdate = true;
-    world.add(im);
+    legacyCauseway.add(im);
   };
   addBoxBatch(slabs, slabMats, true);
   addBoxBatch(curbs, curbGeoMat, false);
@@ -1358,7 +1399,7 @@ let totalPathLen = 0;
   if (slagGeos.length) {
     const mergedSlag = mergePrimitives(slagGeos);
     for (const s of slagGeos) s.geo.dispose();
-    world.add(new THREE.Mesh(mergedSlag, slagMat));
+    legacyCauseway.add(new THREE.Mesh(mergedSlag, slagMat));
   }
 })();
 
@@ -1428,6 +1469,29 @@ const gateWarnMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(C.vermi
   slit.position.set(0, 1.18, 0);
   core.add(slit);
 })();
+
+// Radial battlefield redress: eight ash corridors, three broken slag rings, eight frost waygates.
+core.visible = false;
+const LANE_COUNT = 8, LANE_RADIUS = 14, RADIAL_TRAVEL = 51;
+const COMPASS = ['EAST','NORTHEAST','NORTH','NORTHWEST','WEST','SOUTHWEST','SOUTH','SOUTHEAST'];
+const radialBedMat = new THREE.MeshStandardMaterial({ color:0x39414F, roughness:.96, metalness:0 });
+const radialBeds = new THREE.InstancedMesh(new THREE.BoxGeometry(1,.045,1), radialBedMat, LANE_COUNT);
+for (let i=0;i<LANE_COUNT;i++) {
+  const a=i*Math.PI/4, len=12.8;
+  _q.setFromAxisAngle(_up,-a); _m4.compose(_vA.set(Math.cos(a)*7.4,.025,Math.sin(a)*7.4),_q,_s3.set(len,.045,1.18)); radialBeds.setMatrixAt(i,_m4);
+}
+radialBeds.instanceMatrix.needsUpdate=true; radialBeds.receiveShadow=true; world.add(radialBeds);
+const ringMat = new THREE.MeshStandardMaterial({color:C.slagBase,roughness:.9,metalness:.12});
+for (const r of [4.4,8.1,11.5]) for(let s=0;s<8;s++) {
+  if ((s + Math.round(r*10)) % 3 === 0) continue;
+  const arc = new THREE.Mesh(new THREE.TorusGeometry(r,.12,4,10,Math.PI/5.2),ringMat);
+  arc.rotation.x=Math.PI/2; arc.rotation.z=s*Math.PI/4+.08; arc.position.y=.04; world.add(arc);
+}
+portal.position.set(LANE_RADIUS,1.35,0); portal.rotation.y=0; portal.scale.setScalar(.62);
+for(let i=1;i<LANE_COUNT;i++) {
+  const a=i*Math.PI/4, gate=portal.clone(true);
+  gate.position.set(Math.cos(a)*LANE_RADIUS,1.35,Math.sin(a)*LANE_RADIUS); gate.rotation.y=-a; world.add(gate);
+}
 
 // Exactly 24 Background Landmark Slots (12 chimneys, 8 foundry masses, 4 aqueduct/cooling works)
 // Guaranteed >= 14 internal-pixel quiet gap behind the Furnace crown; depth-banded; sector-cycled.
@@ -1524,8 +1588,9 @@ const landmarkSystem = (() => {
       const h1 = hashInt(sector * 97 + i * 17 + 1);
       const h2 = hashInt(sector * 97 + i * 17 + 2);
       const h3 = hashInt(sector * 97 + i * 17 + 3);
-      let x = s.bx + (h1 - 0.5) * 1.4;
-      const z = s.bz + (h2 - 0.5) * 1.4;
+      const slotA = (i / 24) * Math.PI * 2 + 0.13, slotR = 17.2 + (i%3)*.8;
+      let x = Math.cos(slotA)*slotR + (h1 - 0.5) * 1.4;
+      const z = Math.sin(slotA)*slotR + (h2 - 0.5) * 1.4;
       const rad = 0.35 + h3 * 0.35;
       const baseH = style === 0 ? (3.8 + h1 * 2.2) : style === 1 ? (3.0 + h1 * 1.8) : (3.2 + h1 * 2.0);
       x = keepCrownGap(x, baseH - 0.6, z);
@@ -1552,8 +1617,9 @@ const landmarkSystem = (() => {
       const h1 = hashInt(sector * 131 + i * 29 + 5);
       const h2 = hashInt(sector * 131 + i * 29 + 6);
       const h3 = hashInt(sector * 131 + i * 29 + 7);
-      let x = s.bx + (h1 - 0.5) * 1.2;
-      const z = s.bz + (h2 - 0.5) * 1.2;
+      const slotA = ((12+i) / 24) * Math.PI * 2 + 0.13, slotR = 17.2 + (i%3)*.8;
+      let x = Math.cos(slotA)*slotR + (h1 - 0.5) * 1.2;
+      const z = Math.sin(slotA)*slotR + (h2 - 0.5) * 1.2;
       const w = 2.2 + h1 * 1.5;
       const d = 2.0 + h2 * 1.4;
       const h = (style === 0 ? 2.4 : 1.9) + h3 * 1.8;
@@ -1578,8 +1644,9 @@ const landmarkSystem = (() => {
       const s = slots[20 + i];
       const h1 = hashInt(sector * 173 + i * 37 + 9);
       const h2 = hashInt(sector * 173 + i * 37 + 10);
-      let x = s.bx + (h1 - 0.5) * 1.2;
-      const z = s.bz + (h2 - 0.5) * 1.2;
+      const slotA = ((20+i) / 24) * Math.PI * 2 + 0.13, slotR = 17.8 + (i%2)*.8;
+      let x = Math.cos(slotA)*slotR + (h1 - 0.5) * 1.2;
+      const z = Math.sin(slotA)*slotR + (h2 - 0.5) * 1.2;
       x = keepCrownGap(x, 3.8, z);
       _cTmp.setHex(depthBandColor(x, z));
 
@@ -1635,7 +1702,7 @@ const landmarkSystem = (() => {
 // 6. THE FURNACE: HERO ARCHITECTURE, PHYSICAL PURCHASE MAP & FOUNDATION SEAL
 // ============================================================================
 const towers = [];
-const TOWER_POS = { x: 0.2, z: 0.8 };
+const TOWER_POS = { x: 0, z: 0 };
 
 // Fixed local (x, y, z) slots for the 5 added MULTI-SHOT mouths (NEVER orbit/reorder!)
 const MOUTH_SLOTS = [
@@ -3204,8 +3271,13 @@ function spawnEnemy(type) {
   e.hp = e.maxHp;
   e.speed = d.speed * (1 + (state.wave - 1) * 0.012) * (1 + Math.min(.30, .03 * (state.sector - 1)));
   e.reward = d.reward;
-  e.pathI = 0;
-  e.progress = 0;
+  const spawnIndex = state.waveSpawnIndex || 0;
+  const laneSeed = ((state.wave * 0x9e3779b1) ^ (spawnIndex * 0x85ebca6b)) >>> 0;
+  e.lane = (Math.floor(hashInt(state.wave * 0x9e3779b1) * LANE_COUNT) + spawnIndex * 5) % LANE_COUNT;
+  e.laneAngle = e.lane * Math.PI / 4;
+  e.wobblePhase = hashInt(laneSeed ^ 0x27d4eb2d) * Math.PI * 2;
+  e.travel = 0; e.trailTravel = 0;
+  state.waveSpawnIndex = spawnIndex + 1;
   e.slow = 1;
   e.slowT = 0;
   e.stall = 0;
@@ -3217,16 +3289,16 @@ function spawnEnemy(type) {
   if (!e.mesh) e.mesh = new THREE.Object3D();
   e.mesh.visible = true;
   e.mesh.scale.setScalar(1);
-  e.mesh.position.copy(path[0]);
-  e.mesh.rotation.set(0, Math.PI / 2, 0);
+  e.mesh.position.set(Math.cos(e.laneAngle)*LANE_RADIUS,0.06,Math.sin(e.laneAngle)*LANE_RADIUS);
+  e.mesh.rotation.set(0, e.laneAngle + Math.PI/2, 0);
   enemies.push(e);
 
   vis.portalSurge = Math.max(vis.portalSurge, type === 'boss' ? 1.0 : 0.35);
   if (type === 'boss') {
     triggerCamKick(1.6, 0.25);
-    spawnShockRing(path[0].x, 0.18, path[0].z, 0.4, 2.8, 0.65, C.violet, 0.16, 0.85);
-    spawnLocalLight(path[0].x, 1.4, path[0].z, C.violet, 32, 5.0, 0.45, 900, 'boss');
-    toast('WARNING // THE WINTER BELL APPROACHES');
+    spawnShockRing(e.mesh.position.x, 0.18, e.mesh.position.z, 0.4, 2.8, 0.65, C.violet, 0.16, 0.85);
+    spawnLocalLight(e.mesh.position.x, 1.4, e.mesh.position.z, C.violet, 32, 5.0, 0.45, 900, 'boss');
+    banner(`THE BELL COMES FROM THE ${COMPASS[e.lane]}`);
   }
 }
 
@@ -3264,6 +3336,7 @@ function damage(e, n, color, isCrit = false) {
       startBossDeathProxy(pos, e.mesh.rotation.y);
       const drop = 1 + Math.floor(state.sector / 2) + derived.coreDrop;
       meta.cores += drop;
+      stampSnow(pos.x, pos.z, 0, 1.5, true);
       toast(`WINTER BELL HEART +${drop}`);
     } else {
       // Same-frame crit + death combines bursts using Math.max per category (never duplicate emitters!)
@@ -3392,6 +3465,7 @@ function startWave(early = false) {
   state.sector = Math.floor((state.wave - 1) / 20) + 1;
   state.waveActive = true;
   state.spawnQueue = wavePlan(state.wave);
+  state.waveSpawnIndex = 0;
   state.spawnTimer = 0.1;
   state.countdown = 0;
   banner(`WAVE ${String(state.wave).padStart(2, '0')}${state.wave % 5 === 0 ? ' // WINTER BELL' : ''}`);
@@ -3478,7 +3552,7 @@ function sim(dt) {
     }
   }
 
-  // Enemy updates (exact frozen pathing, speed, glitch RNG, leaks)
+  // Enemy updates: 51-unit timing mapped onto a 14-unit radial lane with deterministic lateral wobble.
   for (let i = enemies.length - 1; i >= 0; i--) {
     const e = enemies[i];
     if (e.type === 'glitch') {
@@ -3493,31 +3567,28 @@ function sim(dt) {
     else e.slow = 1;
     if (e.stall > 0) { e.stall -= dt; continue; }
 
-    let move = e.speed * e.slow * dt;
-    while (move > 0 && e.pathI < path.length - 1) {
-      const a = path[e.pathI], b = path[e.pathI + 1];
-      const dist = a.distanceTo(b), remain = dist - e.progress;
-      if (move < remain) { e.progress += move; move = 0; }
-      else { move -= remain; e.pathI++; e.progress = 0; }
-    }
+    const move = e.speed * e.slow * dt;
+    e.travel += move;
+    e.trailTravel += move;
 
-    if (e.pathI >= path.length - 1) {
+    if (e.travel >= RADIAL_TRAVEL) {
       state.lives -= e.type === 'boss' ? 5 : 1;
       sfx('leak');
       vis.gateLeakFlash = 0.12;
       triggerCamKick(1.5, 0.22);
-      spawnEmberBurst(core.position, 14, 1.1, 0.16, 0.35, 0.3, false, 3);
-      spawnShockRing(core.position.x, 0.16, core.position.z, 0.25, 2.2, 0.35, C.vermilion, 0.14, 0.85);
-      spawnLocalLight(core.position.x, 1.3, core.position.z, C.vermilion, 28, 4.5, 0.24, 900, 'impact');
+      spawnEmberBurst(_vA.set(0,.14,0), 14, 1.1, 0.16, 0.35, 0.3, false, 3);
+      spawnShockRing(0, 0.16, 0, 0.25, 2.2, 0.35, C.vermilion, 0.14, 0.85);
+      spawnLocalLight(0, 1.3, 0, C.vermilion, 28, 4.5, 0.24, 900, 'impact');
       releaseEnemy(e);
       updateHUD();
       if (state.lives <= 0) { endGame(false); return; }
     } else {
-      const a = path[e.pathI], b = path[e.pathI + 1];
-      const segLen = a.distanceTo(b);
-      e.mesh.position.lerpVectors(a, b, e.progress / segLen);
-      _vD.subVectors(b, a);
-      e.mesh.rotation.y = Math.atan2(_vD.x, _vD.z);
+      const u = Math.min(1,e.travel/RADIAL_TRAVEL), radius = LANE_RADIUS*(1-u);
+      const wobble = Math.sin(e.travel*.42+e.wobblePhase)*.4*Math.sin(Math.PI*u);
+      const ca=Math.cos(e.laneAngle), sa=Math.sin(e.laneAngle);
+      e.mesh.position.set(ca*radius-sa*wobble,.06,sa*radius+ca*wobble);
+      e.mesh.rotation.y=e.laneAngle+Math.PI/2;
+      if(e.trailTravel>=.3){ e.trailTravel-=.3; stampSnow(e.mesh.position.x,e.mesh.position.z,e.laneAngle); }
     }
   }
 
@@ -4234,7 +4305,9 @@ function renderUpgrades() {
     if (maxed) cls.push('maxed');
     if (id === 'range' && state.rangePreview) cls.push('rangePreview');
     if (id === vis.lastPurchasedId && sweepElapsed >= 0 && sweepElapsed < 250) cls.push('forgeSweep');
-    return `<button class="${cls.join(' ')}" data-upgrade="${id}" ${maxed || !affordable ? 'disabled' : ''}><strong><span>${node.name}</span><span>R${rank}</span></strong><small>${maxed ? 'MAXIMUM REACHED' : 'NEXT: ' + node.effect}</small><em>${cost}</em></button>`;
+    const pipCap = Number.isFinite(node.max) ? node.max : Math.max(5, Math.min(8, rank + 1));
+    const pips = Array.from({length:pipCap},(_,i)=>`<i class="${i<rank?'on':''}"></i>`).join('');
+    return `<button class="${cls.join(' ')}" data-upgrade="${id}" ${maxed || !affordable ? 'disabled' : ''}><strong><span>${node.name}</span><span class="rankPips" aria-label="Rank ${rank}">${pips}</span></strong><small>${maxed ? 'MAXIMUM REACHED' : 'NEXT: ' + node.effect}</small><em>${maxed ? cost : '<i class="costDiamond"></i>' + cost}</em></button>`;
   }).join('');
   grid.querySelectorAll('[data-upgrade]').forEach(el => {
     el.onclick = () => buyUpgrade(el.dataset.upgrade);
@@ -4263,7 +4336,7 @@ function updateCountdown() {
     ? `WAVE ${String(state.wave).padStart(2, '0')} // ${enemies.length + state.spawnQueue.length} FROSTBOUND`
     : 'FURNACE BREATHING';
   document.querySelector('#countdown').textContent = state.waveActive
-    ? 'Hold the ash causeway'
+    ? 'Hold the radial approaches'
     : state.awaitCall ? 'Hearth banked // press CALL to stoke next wave' : `Next frost wave in ${Math.max(0, state.countdown).toFixed(1)}s — early-call bonus ${Math.ceil(Math.max(0, state.countdown)) * 2} EMB`;
 }
 
@@ -4525,6 +4598,16 @@ function frame(now) {
       acc -= 1 / 60;
     }
     updateVisuals(real); // Wall-clock visual seconds, independent of 1x/2x sim speed
+    trailUploadAcc += real; trailFadeAcc += real;
+    if (trailFadeAcc >= 1) {
+      trailFadeAcc -= 1;
+      trailCtx.fillStyle = 'rgba(255,255,255,.022)';
+      trailCtx.fillRect(0,0,TRAIL_SIZE,TRAIL_SIZE);
+      trailDirty = true;
+    }
+    if (trailDirty && trailUploadAcc >= 1/15) {
+      trailUploadAcc = 0; trailDirty = false; trailTex.needsUpdate = true;
+    }
     updatePerfLadder(real);
   } else {
     // Pause freezes visual playback & shadow refreshes; still reflect UI/state visuals cleanly
