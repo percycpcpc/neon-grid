@@ -1263,35 +1263,47 @@ function stampSnow(x, z, angle, radius = 0.35, melt = false) {
   trailDirty = true;
 }
 
+function applyTrailSurface(mat, snowHex, ashHex, cacheKey, mottle = false) {
+  const snowCol = new THREE.Color(snowHex), ashCol = new THREE.Color(ashHex);
+  mat.customProgramCacheKey = () => cacheKey;
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uTrailMap = { value: trailTex };
+    sh.uniforms.uTrailSnow = { value: snowCol };
+    sh.uniforms.uTrailAsh = { value: ashCol };
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vTrailWPos;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec4 trailLocalPosition = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          trailLocalPosition = instanceMatrix * trailLocalPosition;
+        #endif
+        vTrailWPos = (modelMatrix * trailLocalPosition).xyz;
+      `);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vTrailWPos;\nuniform sampler2D uTrailMap;\nuniform vec3 uTrailSnow;\nuniform vec3 uTrailAsh;`)
+      .replace('#include <map_fragment>', `#include <map_fragment>
+        vec2 trailUv = vTrailWPos.xz / ${TRAIL_WORLD.toFixed(1)} + 0.5;
+        float trailSnow = texture2D(uTrailMap, trailUv).r;
+        float trailMottle = ${mottle ? `1.0 + clamp(
+          sin(vTrailWPos.x * 0.42 + 1.1) * cos(vTrailWPos.z * 0.38 - 0.7) * 0.6 +
+          sin((vTrailWPos.x + vTrailWPos.z) * 0.21 + 2.4) * 0.2,
+          -1.0, 1.0) * 0.08` : '1.0'};
+        diffuseColor.rgb = mix(uTrailAsh, uTrailSnow, smoothstep(0.18, 0.92, trailSnow)) * trailMottle;
+      `);
+  };
+  return mat;
+}
+
 const groundMat = (() => {
   const mat = new THREE.MeshStandardMaterial({
-    color: C.ground,
+    color: 0xffffff,
     map: ashAtlasTex,
     roughness: 0.95,
     metalness: 0.0,
     flatShading: true
   });
   mat.map.repeat.set(6, 6);
-  mat.customProgramCacheKey = () => 'kh-ground-snow-v2';
-  mat.onBeforeCompile = sh => {
-    sh.uniforms.uTrailMap = { value: trailTex };
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', `#include <common>\nvarying vec3 vWPos;`)
-      .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>\nvarying vec3 vWPos;\nuniform sampler2D uTrailMap;`)
-      .replace('#include <map_fragment>', `#include <map_fragment>
-        float m1 = sin(vWPos.x * 0.42 + 1.1) * cos(vWPos.z * 0.38 - 0.7);
-        float m2 = sin((vWPos.x + vWPos.z) * 0.21 + 2.4) * 0.5;
-        float mottle = 1.0 + clamp((m1 * 0.6 + m2 * 0.4), -1.0, 1.0) * 0.08;
-        vec2 trailUv = vWPos.xz / 30.0 + 0.5;
-        float snow = texture2D(uTrailMap, trailUv).r;
-        vec3 snowCol = vec3(0.155, 0.188, 0.242);
-        vec3 ashCol = vec3(0.041, 0.052, 0.070);
-        diffuseColor.rgb = mix(ashCol, snowCol, smoothstep(0.18, 0.92, snow)) * mottle;
-      `);
-  };
-  return mat;
+  return applyTrailSurface(mat, 0x28303E, 0x0A0D12, 'kh-ground-snow-v3', true);
 })();
 
 const ground = new THREE.Mesh(new THREE.BoxGeometry(30, 1.2, 30), groundMat);
@@ -1583,14 +1595,20 @@ const gateWarnMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(C.vermi
 core.visible = false;
 const LANE_COUNT = 8, LANE_RADIUS = 14, RADIAL_TRAVEL = 51;
 const COMPASS = ['EAST','NORTHEAST','NORTH','NORTHWEST','WEST','SOUTHWEST','SOUTH','SOUTHEAST'];
-const radialBedMat = new THREE.MeshStandardMaterial({ color:0x39414F, roughness:.96, metalness:0 });
+const radialBedMat = applyTrailSurface(
+  new THREE.MeshStandardMaterial({ color:0xffffff, roughness:.96, metalness:0 }),
+  0x6E7887, 0x202630, 'kh-radial-bed-trails-v1'
+);
 const radialBeds = new THREE.InstancedMesh(new THREE.BoxGeometry(1,.045,1), radialBedMat, LANE_COUNT);
 for (let i=0;i<LANE_COUNT;i++) {
   const a=i*Math.PI/4, len=12.8;
   _q.setFromAxisAngle(_up,-a); _m4.compose(_vA.set(Math.cos(a)*7.4,.025,Math.sin(a)*7.4),_q,_s3.set(len,.045,1.18)); radialBeds.setMatrixAt(i,_m4);
 }
 radialBeds.instanceMatrix.needsUpdate=true; radialBeds.receiveShadow=true; world.add(radialBeds);
-const ringMat = new THREE.MeshStandardMaterial({color:C.slagBase,roughness:.9,metalness:.12});
+const ringMat = applyTrailSurface(
+  new THREE.MeshStandardMaterial({color:0xffffff,roughness:.9,metalness:.12}),
+  0x596473, 0x202630, 'kh-ring-trails-v1'
+);
 for (const r of [4.4,8.1,11.5]) for(let s=0;s<8;s++) {
   if ((s + Math.round(r*10)) % 3 === 0) continue;
   const arc = new THREE.Mesh(new THREE.TorusGeometry(r,.12,4,10,Math.PI/5.2),ringMat);
@@ -4237,7 +4255,14 @@ function spawnEnemy(type) {
   e.mesh.visible = true;
   e.mesh.scale.setScalar(1);
   e.mesh.position.set(Math.cos(e.laneAngle)*LANE_RADIUS,0.06,Math.sin(e.laneAngle)*LANE_RADIUS);
-  e.mesh.rotation.set(0, e.laneAngle + Math.PI/2, 0);
+  const faceSampleTravel = 0.01;
+  const faceU = faceSampleTravel / RADIAL_TRAVEL;
+  const faceRadius = LANE_RADIUS * (1 - faceU);
+  const faceWobble = Math.sin(faceSampleTravel * .42 + e.wobblePhase) * .4 * Math.sin(Math.PI * faceU);
+  const faceCa = Math.cos(e.laneAngle), faceSa = Math.sin(e.laneAngle);
+  e.faceVX = faceCa * faceRadius - faceSa * faceWobble - e.mesh.position.x;
+  e.faceVZ = faceSa * faceRadius + faceCa * faceWobble - e.mesh.position.z;
+  e.mesh.rotation.set(0, Math.atan2(e.faceVX, e.faceVZ), 0);
   enemies.push(e);
 
   vis.portalSurge = Math.max(vis.portalSurge, type === 'boss' ? 1.0 : 0.35);
@@ -4533,9 +4558,13 @@ function sim(dt) {
       const u = Math.min(1,e.travel/RADIAL_TRAVEL), radius = LANE_RADIUS*(1-u);
       const wobble = Math.sin(e.travel*.42+e.wobblePhase)*.4*Math.sin(Math.PI*u);
       const ca=Math.cos(e.laneAngle), sa=Math.sin(e.laneAngle);
+      const prevX=e.mesh.position.x, prevZ=e.mesh.position.z;
       e.mesh.position.set(ca*radius-sa*wobble,.06,sa*radius+ca*wobble);
-      e.mesh.rotation.y=e.laneAngle+Math.PI/2;
-      if(e.trailTravel>=.3){ e.trailTravel-=.3; stampSnow(e.mesh.position.x,e.mesh.position.z,e.laneAngle); }
+      const faceBlend=1-Math.exp(-12*dt);
+      e.faceVX+=(e.mesh.position.x-prevX-e.faceVX)*faceBlend;
+      e.faceVZ+=(e.mesh.position.z-prevZ-e.faceVZ)*faceBlend;
+      if(Math.hypot(e.faceVX,e.faceVZ)>1e-6) e.mesh.rotation.y=Math.atan2(e.faceVX,e.faceVZ);
+      if(e.trailTravel>=.3){ e.trailTravel-=.3; stampSnow(e.mesh.position.x,e.mesh.position.z,e.mesh.rotation.y); }
     }
   }
 
